@@ -150,8 +150,6 @@ class AutoWifiApp:
             self._stop_event.wait(interval)
 
     def _handle_system_resume(self, elapsed: float):
-        sleep_sec = int(elapsed)
-        self.main_window.log(f"Phát hiện máy tính vừa thức dậy từ chế độ Sleep ({sleep_sec}s).", "info")
         self.tray.update_status("working", "Khôi phục kết nối Wi-Fi sau Sleep...")
 
         self._failed_open_ssids.clear()
@@ -180,10 +178,10 @@ class AutoWifiApp:
         elif captive.get("is_captive"):
             self.tray.update_status("captive", f"Yêu cầu đăng nhập: {ssid or 'Wi-Fi'}")
             now = time.time()
-            if config.get("auto_login_enabled", True) and not self.is_logging_in:
+            if config.get("auto_login_enabled", True) and not self.is_logging_in and not self._is_connecting_open:
                 if now - self.last_attempt_time >= 8:
                     self.last_attempt_time = now
-                    self.main_window.log(f"Phát hiện '{ssid}' yêu cầu đăng nhập portal.", "warning")
+                    self.main_window.log(f"Phát hiện '{ssid or 'Wi-Fi'}' yêu cầu đăng nhập portal.", "warning")
                     threading.Thread(target=self._perform_login, args=(captive.get("portal_url", ""),), daemon=True).start()
         else:
             self.tray.update_status("offline", "Không có kết nối mạng")
@@ -281,7 +279,6 @@ class AutoWifiApp:
         self.tray.update_status("working", "Đang đăng nhập...")
         try:
             ssid = get_wifi_info().get("ssid", "Wi-Fi")
-            self.main_window.log(f"Đang đăng nhập: {ssid}...", "info")
             res = self.solver.solve(portal_url=portal_url)
             if res.get("success"):
                 msg = res.get("message", "Đã kết nối Internet thành công!")

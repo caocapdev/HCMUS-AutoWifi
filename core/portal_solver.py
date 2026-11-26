@@ -143,10 +143,14 @@ class PortalSolver:
                     return
                 if res and res.get("success"):
                     self.log(res.get("message", "Đã gửi xác thực HTTP"), "info")
-                    time.sleep(0.3)
-                    if self.verify_internet(1.2):
-                        result_holder[0] = self._build_success_result(strategy.name)
-                        done_event.set()
+                    for _ in range(4):
+                        if done_event.is_set():
+                            return
+                        time.sleep(0.4)
+                        if self.verify_internet(0.8):
+                            result_holder[0] = self._build_success_result(strategy.name)
+                            done_event.set()
+                            return
             except Exception:
                 pass
 
@@ -385,7 +389,7 @@ class PortalSolver:
                     button_name = val.get("buttonClicked")
 
                     if status == "clicked":
-                        self.log(f"Kích hoạt: {button_name}. Đang đợi kết nối...", "success")
+                        self.log(f"Kích hoạt nút nhấn: {button_name}. Đang đợi kết nối...", "success")
                         is_form_submit = any(k in (button_name or "").lower() for k in [
                             "frmlogin", "submit", "mikrotik", "extreme", "completead", "authenticat", "grant", "giải cứu", "uam", "biểu mẫu"
                         ])

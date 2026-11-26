@@ -30,6 +30,35 @@ class AwingPortal(BasePortal):
 
         return 'name="username"' in lower_html and 'value="awing' in lower_html
 
+    @staticmethod
+    def _follow_html_redirects(session: requests.Session, resp, headers: Optional[Dict[str, str]] = None, max_hops: int = 3):
+        """Follow meta-refresh or JS location redirects that requests doesn't follow automatically."""
+        for _ in range(max_hops):
+            if not resp or not getattr(resp, "text", None):
+                break
+            html, cur_url = resp.text, resp.url
+            redir = None
+            soup = BeautifulSoup(html, "html.parser")
+            meta = soup.find("meta", attrs={"http-equiv": re.compile(r"refresh", re.I)})
+            if meta and meta.get("content"):
+                m = re.search(r"""url=['"]?([^'">\s]+)""", meta["content"], re.I)
+                if m:
+                    redir = m.group(1).strip()
+            if not redir:
+                m = re.search(r"""(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]""", html, re.I)
+                if m:
+                    redir = m.group(1).strip()
+            if not redir:
+                break
+            try:
+                next_url = urllib.parse.urljoin(cur_url, redir)
+                if next_url == cur_url:
+                    break
+                resp = session.get(next_url, headers=headers, timeout=3.0, allow_redirects=True)
+            except Exception:
+                break
+        return resp
+
     def solve_http(self, session: requests.Session, portal_url: str, html: str) -> Optional[Dict[str, Any]]:
         """Fast-path HTTP login for Extreme Networks, Cisco Meraki, and MikroTik gateways."""
         import time as _time
@@ -50,24 +79,15 @@ class AwingPortal(BasePortal):
 
         # Follow initial splash redirect
         if soup and not soup.find("form") and ("network-auth.com" in portal_url or "splash" in portal_url or "186.186." in portal_url):
-            redir = None
-            meta = soup.find("meta", attrs={"http-equiv": re.compile(r"refresh", re.I)})
-            if meta and meta.get("content"):
-                m = re.search(r"""url=['"]?([^'"]+)""", meta["content"], re.I)
-                if m: redir = m.group(1).strip()
-            if not redir:
-                m = re.search(r"""(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]""", html, re.I)
-                if m: redir = m.group(1).strip()
-            if redir:
-                try:
-                    redir_url = urllib.parse.urljoin(portal_url, redir)
-                    resp = session.get(redir_url, timeout=3.0, allow_redirects=True)
-                    portal_url, html = resp.url, resp.text
-                    parsed_url = urllib.parse.urlparse(portal_url)
-                    qs = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=True)
-                    soup = BeautifulSoup(html, "html.parser")
-                except Exception:
-                    pass
+            class _InitResp:
+                def __init__(self, u, t):
+                    self.url, self.text = u, t
+            followed = self._follow_html_redirects(session, _InitResp(portal_url, html), max_hops=2)
+            if followed and followed.url != portal_url:
+                portal_url, html = followed.url, followed.text
+                parsed_url = urllib.parse.urlparse(portal_url)
+                qs = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=True)
+                soup = BeautifulSoup(html, "html.parser")
 
         # 1. Extreme Networks
         try:
@@ -110,17 +130,20 @@ class AwingPortal(BasePortal):
                     m = re.search(r"""["']base_grant_url["']\s*:\s*["']([^"']+)["']""", html) or re.search(r"""base_grant_url=([^&"']+)""", html)
                     if m: base_grant = urllib.parse.unquote(m.group(1))
 
-            headers = {"Referer": portal_url, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+            origin = f"{parsed_url.scheme}://{parsed_url.netloc}" if parsed_url.netloc else "https://v2.awingconnect.vn"
+            headers = {"Origin": origin, "Referer": portal_url, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
             # 2a. Meraki Sign-on URL
             if direct_login and ("network-auth.com" in direct_login or "splash" in direct_login):
-                session.post(direct_login, data={"success_url": "https://v2.awingconnect.vn/Success", "username": "awing60", "password": "Awing60@2018"}, headers=headers, timeout=3.5)
+                r = session.post(direct_login, data={"success_url": "https://v2.awingconnect.vn/Success", "username": "awing60", "password": "Awing60@2018"}, headers=headers, timeout=3.5)
+                self._follow_html_redirects(session, r, headers=headers)
                 return {"success": True, "message": "Gửi xác thực Cisco Meraki HTTP: awing60"}
 
             # 2b. Meraki Click-Through Grant URL
             if base_grant and ("network-auth.com" in base_grant or "splash" in base_grant):
                 grant_params = {"continue_url": qs.get("user_continue_url", ["http://v1.awingconnect.vn/Success"])[0], "duration": "7200"}
-                session.get(base_grant, params=grant_params, headers=headers, timeout=3.5)
+                r = session.get(base_grant, params=grant_params, headers=headers, timeout=3.5)
+                self._follow_html_redirects(session, r, headers=headers)
                 return {"success": True, "message": "Gửi xác thực Cisco Meraki Grant HTTP"}
 
             # 2c. Form-based extraction
@@ -134,15 +157,14 @@ class AwingPortal(BasePortal):
                         m_method = (m_form.get("method") or "POST").upper()
 
                         if data.get("username") and m_action.startswith("http"):
-                            session.post(m_action, data=data, headers=headers, timeout=3.5)
+                            r = session.post(m_action, data=data, headers=headers, timeout=3.5)
+                            self._follow_html_redirects(session, r, headers=headers)
                             return {"success": True, "message": f"Gửi xác thực Cisco Meraki HTTP: {data.get('username')}"}
                         elif "grant" in m_action or "network-auth.com" in m_action or m_action.startswith("http"):
                             data.setdefault("continue_url", "http://v1.awingconnect.vn/Success")
                             data.setdefault("duration", "7200")
-                            if m_method == "GET":
-                                session.get(m_action, params=data, headers=headers, timeout=3.5)
-                            else:
-                                session.post(m_action, data=data, headers=headers, timeout=3.5)
+                            r = session.get(m_action, params=data, headers=headers, timeout=3.5) if m_method == "GET" else session.post(m_action, data=data, headers=headers, timeout=3.5)
+                            self._follow_html_redirects(session, r, headers=headers)
                             return {"success": True, "message": "Gửi xác thực Cisco Meraki Grant HTTP"}
         except Exception:
             pass
