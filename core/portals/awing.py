@@ -3,7 +3,7 @@ import urllib.parse
 from typing import Optional, Dict, Any
 import requests
 from bs4 import BeautifulSoup
-from core.config import config, save_debug_artifact
+from core.config import config, save_debug_artifact, make_debug_session_id
 from core.portals.base import BasePortal
 from core.portals.wimesh_spa import resolve_wimesh_spa_redirect
 
@@ -141,7 +141,8 @@ class AwingPortal(BasePortal):
             ctx_dto = r_verify.json()
             if config.get("debug_mode", False):
                 import json as _json
-                save_debug_artifact("awing_spa", "verify_url.json", _json.dumps(ctx_dto, indent=2, ensure_ascii=False))
+                dbg_id = getattr(session, "_debug_dir", None) or make_debug_session_id("awing")
+                save_debug_artifact(dbg_id, "04_awing_verify_url.json", _json.dumps(ctx_dto, indent=2, ensure_ascii=False))
             captive_ctx = ctx_dto.get("captiveContext") or {}
             form_html = captive_ctx.get("contentAuthenForm") or ""
 
@@ -407,17 +408,16 @@ class AwingPortal(BasePortal):
             pass
 
         if config.get("debug_mode", False):
-            import time as _t
-            dbg_id = f"awing_{int(_t.time())}"
-            save_debug_artifact(dbg_id, "portal.html", html or "")
-            save_debug_artifact(dbg_id, "meta.txt", f"portal_url={portal_url}\nspa_err={spa_err}\nredir_err={redir_err}\n")
+            dbg_id = getattr(session, "_debug_dir", None) or make_debug_session_id("awing")
+            save_debug_artifact(dbg_id, "05_failed_portal.html", html or "")
+            save_debug_artifact(dbg_id, "05_failed_meta.txt", f"portal_url={portal_url}\nspa_err={spa_err}\nwimesh_err={wimesh_err}\nredir_err={redir_err}\n")
             if soup and parsed_url.netloc:
                 for idx, sc in enumerate(soup.find_all("script", src=True)):
                     src = urllib.parse.urljoin(portal_url, sc["src"])
                     try:
                         r_js = session.get(src, timeout=2.5)
                         r_js.encoding = "utf-8"
-                        save_debug_artifact(dbg_id, f"script_{idx}.js", f"// {src}\n{r_js.text}")
+                        save_debug_artifact(dbg_id, f"06_script_{idx}.js", f"// {src}\n{r_js.text}")
                     except Exception:
                         pass
 

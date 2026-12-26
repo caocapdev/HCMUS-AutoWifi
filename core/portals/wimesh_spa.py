@@ -10,7 +10,7 @@ from typing import Optional, Tuple
 import requests
 from bs4 import BeautifulSoup
 
-from core.config import config, save_debug_artifact
+from core.config import config, save_debug_artifact, make_debug_session_id
 
 # Standard AES Rijndael S-box & Inverse S-box
 _SBOX = (
@@ -247,8 +247,9 @@ def resolve_wimesh_spa_redirect(session: requests.Session, portal_url: str, html
             "campaignCode": campaign_code,
         }
 
+        dbg_id = getattr(session, "_debug_dir", None) or make_debug_session_id("wimesh")
         if config.get("debug_mode", False):
-            save_debug_artifact("wimesh_spa", "decrypted_config.json", json.dumps(cfg, indent=2, ensure_ascii=False))
+            save_debug_artifact(dbg_id, "02_wimesh_config.json", json.dumps(cfg, indent=2, ensure_ascii=False))
 
         servers = cfg.get("listServer") or []
         retries = max(1, int(cfg.get("retryTimes") or 1))
@@ -261,7 +262,7 @@ def resolve_wimesh_spa_redirect(session: requests.Session, portal_url: str, html
                     rc = session.post(check_url, json=payload, timeout=4.0)
                     res_json = rc.json()
                     if config.get("debug_mode", False):
-                        save_debug_artifact("wimesh_spa", "check_response.json", json.dumps(res_json, indent=2, ensure_ascii=False))
+                        save_debug_artifact(dbg_id, "03_wimesh_check.json", json.dumps(res_json, indent=2, ensure_ascii=False))
                     if res_json.get("result"):
                         data = res_json.get("data") or {}
                         action_type = str(data.get("run") or data.get("type") or "").upper()

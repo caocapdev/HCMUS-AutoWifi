@@ -13,7 +13,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-from core.config import config, save_debug_artifact
+from core.config import config, save_debug_artifact, make_debug_session_id
 from core.network_checker import get_wifi_info, check_internet_fast
 from core.portals import find_portal_strategy, BasePortal
 
@@ -131,10 +131,14 @@ class PortalSolver:
             if attempt == 0:
                 time.sleep(0.8)
 
-        if config.get("debug_mode", False) and page_html:
-            dbg_id = time.strftime("%Y%m%d_%H%M%S")
-            save_debug_artifact(dbg_id, "01_landing.html", page_html)
-            save_debug_artifact(dbg_id, "00_meta.txt", f"target_url={target_url}\nlanding_url={landing_url}\n")
+        if config.get("debug_mode", False):
+            wifi = get_wifi_info()
+            ssid = wifi.get("ssid", "") if wifi.get("connected") else ""
+            dbg_id = make_debug_session_id(ssid)
+            session._debug_dir = dbg_id
+            save_debug_artifact(dbg_id, "00_meta.txt", f"ssid={ssid or 'unknown'}\ntarget_url={target_url}\nlanding_url={landing_url}\n")
+            if page_html:
+                save_debug_artifact(dbg_id, "01_landing.html", page_html)
             self.log(f"Debug: đã xuất portal vào debug_logs/{dbg_id}/", "info")
 
         portal_strategy = find_portal_strategy(landing_url, page_html)
@@ -185,7 +189,7 @@ class PortalSolver:
                 self.log(res["message"], "warning")
         except Exception as e:
             if not stop_event:
-                self.log(f"HTTP lỗi: {e}", "warning")
+                self.log(f"Lỗi HTTP: {e}", "warning")
         return None
 
     def _run_browser(self, landing_url: str, strategy: BasePortal, stop_event: threading.Event = None) -> dict:
@@ -476,7 +480,7 @@ class PortalSolver:
                     button_name = val.get("buttonClicked")
 
                     if status == "clicked":
-                        self.log(f"Kích hoạt nút nhấn: {button_name}. Đang đợi kết nối...", "success")
+                        self.log(f"Đã nhấn nút: {button_name}. Đang đợi kết nối...", "success")
                         is_form_submit = any(k in (button_name or "").lower() for k in [
                             "frmlogin", "submit", "mikrotik", "extreme", "completead", "authenticat", "grant", "giải cứu", "uam", "biểu mẫu"
                         ])

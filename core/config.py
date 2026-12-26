@@ -1,8 +1,10 @@
 import os
+import re
 import json
 import sys
+import time
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 AUTHOR_URL = "https://caocap.dev"
 GITHUB_REPO_URL = "https://github.com/caocapdev/HCMUS-AutoWifi"
 
@@ -22,6 +24,8 @@ DEFAULT_CONFIG = {
     "ignore_ssl_errors": True,
     "browser_speed_optimization": True,
     "debug_mode": False,
+    "auto_check_updates": True,
+    "auto_download_update": False,
     "notifications": False,
     "close_to_tray": True,
     "portal_redirect_url": "http://www.msftconnecttest.com/redirect",
@@ -83,6 +87,11 @@ class ConfigManager:
         self.data["last_login_time"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.data["last_ssid"] = ssid
         self.save()
+
+def make_debug_session_id(ssid: str = "") -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", (ssid or "").strip()).strip("_") or "wifi"
+    return f"{safe[:40]}_{time.strftime('%Y%m%d_%H%M%S')}"
+
 
 def save_debug_artifact(session_dir: str, filename: str, content: str):
     if not config.get("debug_mode", False) or not content:

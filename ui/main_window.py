@@ -261,6 +261,10 @@ class MainWindow:
             if canvas.winfo_exists():
                 canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
+        def _on_combo_mousewheel(event):
+            _on_mousewheel(event)
+            return "break"
+
         canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
         canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
 
@@ -326,16 +330,37 @@ class MainWindow:
         self.combo_startup = ttk.Combobox(row_startup, values=STARTUP_CHOICES, state="readonly", font=("Segoe UI", 10))
         self.combo_startup.set(MODE_LABELS.get(get_current_startup_mode(), STARTUP_CHOICES[0]))
         self.combo_startup.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        _add_checkbox(g_app, "notifications", "Gửi thông báo khi đăng nhập thành công", True)
-        _add_checkbox(g_app, "close_to_tray", "Thu nhỏ vào khay hệ thống khi đóng cửa sổ", True)
-        _add_checkbox(g_app, "debug_mode", "Chế độ Debug (xuất log và HTML/JS portal vào debug_logs/)", False)
+        self.combo_startup.bind("<MouseWheel>", _on_combo_mousewheel)
+        _add_checkbox(g_app, "notifications", "Thông báo khi đăng nhập thành công", True)
+        _add_checkbox(g_app, "close_to_tray", "Thu nhỏ vào khay hệ thống khi đóng", True)
+        _add_checkbox(g_app, "debug_mode", "Chế độ Debug (lưu log và dữ liệu portal)", False)
 
-        # Group 2: Tự động kết nối & Chuyển Wi-Fi
+        # Group 2: Cập nhật ứng dụng
+        g_update = _make_group("Cập nhật ứng dụng")
+        _add_checkbox(g_update, "auto_check_updates", "Tự động kiểm tra cập nhật khi có mạng", True)
+        _add_checkbox(g_update, "auto_download_update", "Tự động tải và cài đặt bản cập nhật mới", False)
+
+        row_upd = tk.Frame(g_update, bg=CARD_BG)
+        row_upd.pack(fill=tk.X, pady=(6, 0))
+        self.lbl_update_status = tk.Label(
+            row_upd, text=f"Phiên bản hiện tại: v{APP_VERSION}",
+            font=("Segoe UI", 9), fg=TEXT_MUTED, bg=CARD_BG, anchor="w"
+        )
+        self.lbl_update_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self.btn_check_update = tk.Button(
+            row_upd, text="Kiểm tra cập nhật", font=("Segoe UI", 9, "bold"),
+            fg=TEXT_MAIN, bg=PRIMARY_BLUE, activebackground=PRIMARY_HOVER, activeforeground="#ffffff",
+            relief=tk.FLAT, padx=12, pady=5, cursor="hand2", command=self._on_check_updates
+        )
+        self.btn_check_update.pack(side=tk.RIGHT)
+
+        # Group 3: Tự động kết nối & Chuyển Wi-Fi
         g_wifi = _make_group("Tự động kết nối & Chuyển Wi-Fi")
         _add_checkbox(g_wifi, "auto_login_enabled", "Tự động đăng nhập khi phát hiện Captive Portal", True)
-        _add_checkbox(g_wifi, "auto_connect_open_portals", "Tự động tìm & chuyển sang Wi-Fi khác khi mất mạng hoặc portal lỗi", True)
+        _add_checkbox(g_wifi, "auto_connect_open_portals", "Tự động chuyển Wi-Fi khi mất mạng hoặc portal lỗi", True)
 
-        # Group 3: Trình duyệt & Xử lý Portal
+        # Group 4: Trình duyệt & Xử lý Portal
         g_solver = _make_group("Trình duyệt & Xử lý Portal")
         row_solver = tk.Frame(g_solver, bg=CARD_BG)
         row_solver.pack(fill=tk.X, pady=(0, 6))
@@ -343,11 +368,12 @@ class MainWindow:
         self.combo_solver = ttk.Combobox(row_solver, values=SOLVER_CHOICES, state="readonly", font=("Segoe UI", 10))
         self.combo_solver.set(SOLVER_MODE_LABELS.get(config.get("solver_mode", "both"), SOLVER_CHOICES[0]))
         self.combo_solver.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        _add_checkbox(g_solver, "headless", "Chế độ ẩn trình duyệt (Headless)", True)
-        _add_checkbox(g_solver, "ignore_ssl_errors", "Tự động bỏ qua cảnh báo bảo mật (Not Secure / SSL)", True)
-        _add_checkbox(g_solver, "browser_speed_optimization", "Tối ưu tốc độ trình duyệt (Tắt GPU, chống throttle)", True)
+        self.combo_solver.bind("<MouseWheel>", _on_combo_mousewheel)
+        _add_checkbox(g_solver, "headless", "Chạy ẩn trình duyệt (Headless)", True)
+        _add_checkbox(g_solver, "ignore_ssl_errors", "Tự động bỏ qua cảnh báo chứng chỉ SSL", True)
+        _add_checkbox(g_solver, "browser_speed_optimization", "Tối ưu tốc độ trình duyệt", True)
 
-        # Group 4: Thời gian & Giới hạn
+        # Group 5: Thời gian & Giới hạn
         g_timing = _make_group("Thời gian & Giới hạn")
         self.var_interval = tk.StringVar(value=str(config.get("check_interval", 1)))
         self.var_scan_cooldown = tk.StringVar(value=str(config.get("scan_open_cooldown", 12)))
@@ -442,6 +468,34 @@ class MainWindow:
 
     def _on_check_now(self):
         self.callbacks.get("check_now", lambda: None)()
+
+    def _on_check_updates(self):
+        self.callbacks.get("check_updates", lambda: None)()
+
+    def set_update_status(self, text: str, color: str = TEXT_MUTED, busy: bool = False, btn_text: str = None):
+        def _apply():
+            if hasattr(self, "lbl_update_status"):
+                self.lbl_update_status.config(text=text, fg=color)
+            if hasattr(self, "btn_check_update"):
+                label = btn_text if btn_text is not None else ("Đang kiểm tra..." if busy else "Kiểm tra cập nhật")
+                self.btn_check_update.config(
+                    state=tk.DISABLED if busy else tk.NORMAL,
+                    text=label
+                )
+        self.root.after(0, _apply)
+
+    def prompt_update(self, info: dict, on_confirm):
+        def _ask():
+            latest = info.get("latest_version", "")
+            notes = info.get("notes", "")
+            snippet = f"\n\nGhi chú:\n{notes[:300]}{'...' if len(notes) > 300 else ''}" if notes else ""
+            msg = (
+                f"Đã có phiên bản mới v{latest} (hiện tại v{info.get('current_version', APP_VERSION)})."
+                f"{snippet}\n\nBạn có muốn cập nhật ngay không?"
+            )
+            if messagebox.askyesno("Cập nhật HCMUS AutoWifi", msg):
+                on_confirm()
+        self.root.after(0, _ask)
 
     def on_close_requested(self):
         if config.get("close_to_tray", True):

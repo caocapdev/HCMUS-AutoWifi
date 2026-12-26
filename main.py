@@ -30,6 +30,7 @@ from core.network_checker import (
 )
 from core.portal_solver import PortalSolver
 from core.notifier import show_notification
+from core.updater import check_github_update, download_and_apply_update
 from ui.main_window import MainWindow
 from ui.tray_icon import TrayIconManager
 
@@ -50,12 +51,16 @@ class AutoWifiApp:
         self._portal_attempts = {}
         self._offline_streak = 0
         self._last_connected_ssid = None
+        self._update_checked = False
+        self._checking_update = False
+        self._applying_update = False
         self._stop_event = threading.Event()
 
         callbacks = {
             "show_window": self.show_window,
             "manual_login": self.trigger_manual_login,
             "check_now": self.trigger_check_now,
+            "check_updates": self.trigger_check_updates,
             "exit_app": self.exit_app,
             "on_startup_changed": lambda: self.main_window.sync_startup_mode_ui()
         }
@@ -197,6 +202,9 @@ class AutoWifiApp:
                 self._failed_open_ssids.pop(ssid_key, None)
                 self._portal_attempts.pop(ssid_key, None)
             self.tray.update_status("online", f"Đã kết nối: {ssid or 'Wi-Fi'}")
+            if not self._update_checked and config.get("auto_check_updates", True):
+                self._update_checked = True
+                self.trigger_check_updates(manual=False)
             return
 
         if captive.get("is_captive"):
@@ -371,6 +379,90 @@ class AutoWifiApp:
 
         if should_switch and not self._is_connecting_open:
             threading.Thread(target=self._scan_and_connect_open_portal, args=(True,), daemon=True).start()
+
+    def trigger_check_updates(self, manual: bool = True):
+        if self._checking_update or self._applying_update:
+            return
+        self._checking_update = True
+        self.main_window.set_update_status("Đang kiểm tra cập nhật...", busy=True)
+        threading.Thread(target=self._check_updates_worker, args=(manual,), daemon=True).start()
+
+    def _apply_update_worker(self, info: dict):
+        if self._applying_update:
+            return
+        self._applying_update = True
+        latest = info.get("latest_version", "")
+        last_milestone = [0]
+        try:
+            self.main_window.set_update_status(f"Đang tải bản v{latest}: 0%", busy=True, btn_text="Đang tải 0%...")
+            self.main_window.log(f"Bắt đầu tải bản cập nhật v{latest}...", "info")
+
+            def _on_progress(pct, downloaded, total):
+                mb_done = downloaded / 1048576
+                if pct is not None:
+                    mb_tot = total / 1048576
+                    self.main_window.set_update_status(
+                        f"Đang tải v{latest}: {pct}% ({mb_done:.1f}/{mb_tot:.1f} MB)",
+                        busy=True,
+                        btn_text=f"Đang tải {pct}%..."
+                    )
+                    milestone = (pct // 25) * 25
+                    if milestone in (25, 50, 75, 100) and milestone > last_milestone[0]:
+                        last_milestone[0] = milestone
+                        self.main_window.log(f"Đang tải bản cập nhật v{latest}: {milestone}% ({mb_done:.1f}/{mb_tot:.1f} MB)", "info")
+                else:
+                    self.main_window.set_update_status(f"Đang tải v{latest}: {mb_done:.1f} MB", busy=True, btn_text="Đang tải...")
+
+            res = download_and_apply_update(
+                info.get("download_url", ""),
+                info.get("release_url", ""),
+                relaunch_tray=self.start_in_tray,
+                progress_cb=_on_progress,
+            )
+            if res.get("ok"):
+                self.main_window.log(res.get("message", "Đang cập nhật..."), "success")
+                if res.get("restart"):
+                    self.main_window.set_update_status(f"Đang cài đặt v{latest} và khởi động lại...", "#10b981", busy=True, btn_text="Đang khởi động lại...")
+                    self.main_window.root.after(200, self.exit_app)
+                else:
+                    self.main_window.set_update_status(f"Đã mở trang tải v{latest}")
+            else:
+                err = res.get("message", "Lỗi không xác định")
+                self.main_window.log(f"Cập nhật thất bại: {err}", "error")
+                self.main_window.set_update_status("Cập nhật thất bại", "#ef4444")
+        finally:
+            self._applying_update = False
+
+    def _check_updates_worker(self, manual: bool):
+        try:
+            info = check_github_update()
+            if not info.get("ok"):
+                err = info.get("error", "Lỗi kết nối")
+                self.main_window.set_update_status("Không thể kiểm tra cập nhật", "#f59e0b")
+                if manual:
+                    self.main_window.log(f"Không kiểm tra được cập nhật: {err}", "warning")
+                return
+
+            latest = info.get("latest_version", "")
+            if not info.get("has_update"):
+                self.main_window.set_update_status(f"Đang dùng bản mới nhất (v{APP_VERSION})", "#10b981")
+                if manual:
+                    self.main_window.log(f"Bạn đang dùng phiên bản mới nhất (v{APP_VERSION}).", "success")
+                return
+
+            self.main_window.set_update_status(f"Có bản mới: v{latest} (hiện tại v{APP_VERSION})", "#38bdf8")
+            self.main_window.log(f"Có bản cập nhật mới: v{latest}", "info")
+            show_notification("Có bản cập nhật mới", f"HCMUS AutoWifi v{latest} đã sẵn sàng.")
+
+            def _start_apply():
+                threading.Thread(target=self._apply_update_worker, args=(info,), daemon=True).start()
+
+            if config.get("auto_download_update", False):
+                _start_apply()
+            elif manual:
+                self.main_window.prompt_update(info, _start_apply)
+        finally:
+            self._checking_update = False
 
     def exit_app(self):
         self.is_running = False

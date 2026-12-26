@@ -2,6 +2,17 @@
 
 Mọi thay đổi đáng chú ý của HCMUS AutoWifi được ghi nhận tại đây.
 
+## [1.2.1] - 2026-12-26
+
+### Tính năng mới
+- Thêm bộ kiểm tra và tự động cập nhật phiên bản mới kèm hiển thị phần trăm tải và log tiến trình.
+- Tổ chức thư mục debug trong `debug_logs/` theo tên Wi-Fi và thời gian (`<SSID>_<YYYYMMDD_HHMMSS>`).
+
+### Sửa & Tối ưu
+- Sửa lỗi tự khởi động lại sau khi cập nhật bản `.exe` (dọn biến môi trường `_MEIPASS`/`_MEIPASS2` của PyInstaller và đợi tiến trình cũ thoát hẳn).
+- Sửa lỗi `Combobox` trong Cài đặt bị nhảy giá trị khi cuộn chuột.
+- Đưa mục `Cập nhật ứng dụng` lên đầu phần cài đặt kết nối và rút gọn nội dung hiển thị, log.
+
 ## [1.2.0] - 2026-12-26
 
 ### Tính năng mới

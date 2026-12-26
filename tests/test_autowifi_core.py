@@ -12,6 +12,7 @@ from core.portals.awing import AwingPortal
 from core.portals.base import BasePortal
 from core.portals.generic import GenericPortal
 from core.portals.wimesh_spa import aes_cbc_decrypt, rsa_oaep_decrypt, decrypt_wimesh_config, _parse_wifi_info_json, resolve_wimesh_spa_redirect
+import core.updater as updater
 import main as app_main
 
 
@@ -312,6 +313,8 @@ class TestDebugMode(unittest.TestCase):
                 cfg.append_debug_log("line1")
                 self.assertTrue(os.path.isfile(os.path.join(tmp, "debug_logs", "sess1", "portal.html")))
                 self.assertTrue(os.path.isfile(os.path.join(tmp, "debug_logs", "autowifi.log")))
+            sid = cfg.make_debug_session_id("Free Wi-MESH - Rescue / KTX")
+            self.assertTrue(sid.startswith("Free_Wi-MESH_-_Rescue_KTX_"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -374,6 +377,118 @@ class TestWimeshSpaCrypto(unittest.TestCase):
         res = GenericPortal().solve_http(FakeSession(), "http://hotel.local/start", redir_html)
         self.assertTrue(res and res["success"])
         self.assertEqual(calls[-1], ("POST", "http://hotel.local/auth", {"accept": "on"}))
+
+
+class TestUpdater(unittest.TestCase):
+    def test_version_compare_and_api_url(self):
+        self.assertTrue(updater.is_newer_version("v1.2.1", "1.2.0"))
+        self.assertTrue(updater.is_newer_version("1.3", "1.2.9"))
+        self.assertFalse(updater.is_newer_version("v1.2.0", "1.2.0"))
+        self.assertFalse(updater.is_newer_version("1.1.9", "1.2.0"))
+        self.assertEqual(
+            updater.get_latest_release_api_url("https://github.com/caocapdev/HCMUS-AutoWifi"),
+            "https://api.github.com/repos/caocapdev/HCMUS-AutoWifi/releases/latest",
+        )
+
+    def test_check_github_update_states(self):
+        newer = FakeResp(200, url="https://api.github.com")
+        newer.json = lambda: {
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/caocapdev/HCMUS-AutoWifi/releases/tag/v9.9.9",
+            "body": "Fix things",
+            "assets": [{"name": "HCMUS_AutoWifi.exe", "browser_download_url": "https://dl/HCMUS_AutoWifi.exe"}],
+        }
+        with patch("core.updater.requests.get", return_value=newer):
+            info = updater.check_github_update()
+        self.assertTrue(info["ok"])
+        self.assertTrue(info["has_update"])
+        self.assertEqual(info["latest_version"], "9.9.9")
+        self.assertEqual(info["download_url"], "https://dl/HCMUS_AutoWifi.exe")
+
+        same = FakeResp(200, url="https://api.github.com")
+        same.json = lambda: {"tag_name": f"v{updater.APP_VERSION}", "assets": []}
+        with patch("core.updater.requests.get", return_value=same):
+            info = updater.check_github_update()
+        self.assertTrue(info["ok"])
+        self.assertFalse(info["has_update"])
+
+        with patch("core.updater.requests.get", side_effect=OSError("offline")):
+            err_info = updater.check_github_update()
+        self.assertFalse(err_info["ok"])
+        self.assertFalse(err_info["has_update"])
+
+    def test_clean_updater_env_and_download_progress(self):
+        import tempfile
+        import shutil
+        with patch.dict(os.environ, {"_MEIPASS2": "C:\\Temp\\_MEI999", "_PYI_ARCHIVE_FILE": "x", "TCL_LIBRARY": "y"}, clear=False):
+            cleaned = updater._clean_updater_env()
+        self.assertNotIn("_MEIPASS2", cleaned)
+        self.assertNotIn("_PYI_ARCHIVE_FILE", cleaned)
+        self.assertNotIn("TCL_LIBRARY", cleaned)
+        self.assertEqual(cleaned.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+
+        tmp = tempfile.mkdtemp(prefix="upd_test_")
+        fake_exe = os.path.join(tmp, "HCMUS_AutoWifi.exe")
+        payload = b"MZ" + (b"0" * 2046)
+        progress_events = []
+
+        class StreamResp:
+            headers = {"Content-Length": str(len(payload))}
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def raise_for_status(self): pass
+            def iter_content(self, chunk_size=65536):
+                yield payload[:1024]
+                yield payload[1024:]
+
+        try:
+            with open(fake_exe, "wb") as f:
+                f.write(b"MZold")
+            with patch.object(updater.sys, "frozen", True, create=True), \
+                 patch.object(updater.sys, "executable", fake_exe), \
+                 patch("core.updater.requests.get", return_value=StreamResp()), \
+                 patch("core.updater.subprocess.Popen") as mock_popen:
+                res = updater.download_and_apply_update(
+                    "https://dl/app.exe", "https://rel",
+                    progress_cb=lambda pct, dl, tot: progress_events.append((pct, dl, tot))
+                )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["restart"])
+            self.assertEqual([p[0] for p in progress_events], [50, 100])
+            mock_popen.assert_called_once()
+            bat_path = mock_popen.call_args[0][0][2]
+            with open(bat_path, "r", encoding="utf-8") as bf:
+                bat_text = bf.read()
+            self.assertIn('set "_MEIPASS2="', bat_text)
+            self.assertIn('PYINSTALLER_RESET_ENVIRONMENT=1', bat_text)
+            try:
+                os.remove(bat_path)
+            except OSError:
+                pass
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestSettingsUi(unittest.TestCase):
+    def test_combobox_wheel_does_not_change_value_and_update_options_exist(self):
+        from ui.main_window import MainWindow
+        with patch("ui.main_window.get_current_startup_mode", return_value="task"):
+            win = MainWindow({})
+        try:
+            win.root.withdraw()
+            before_startup = win.combo_startup.get()
+            before_solver = win.combo_solver.get()
+            win.combo_startup.event_generate("<MouseWheel>", delta=-120)
+            win.combo_solver.event_generate("<MouseWheel>", delta=120)
+            win.root.update_idletasks()
+            self.assertEqual(win.combo_startup.get(), before_startup)
+            self.assertEqual(win.combo_solver.get(), before_solver)
+            self.assertIn("auto_check_updates", win.checkbox_vars)
+            self.assertIn("auto_download_update", win.checkbox_vars)
+            self.assertTrue(bool(win.combo_startup.bind("<MouseWheel>")))
+            self.assertTrue(bool(win.combo_solver.bind("<MouseWheel>")))
+        finally:
+            win.root.destroy()
 
 
 if __name__ == "__main__":
