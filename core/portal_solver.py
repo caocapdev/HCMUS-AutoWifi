@@ -480,10 +480,13 @@ class PortalSolver:
                     button_name = val.get("buttonClicked")
 
                     if status == "clicked":
-                        self.log(f"Đã nhấn nút: {button_name}. Đang đợi kết nối...", "success")
                         is_form_submit = any(k in (button_name or "").lower() for k in [
-                            "frmlogin", "submit", "mikrotik", "extreme", "completead", "authenticat", "grant", "giải cứu", "uam", "biểu mẫu"
+                            "frmlogin", "submit", "mikrotik", "extreme", "meraki", "xác thực", "completead", "authenticat", "grant", "giải cứu", "uam", "biểu mẫu"
                         ])
+                        if is_form_submit:
+                            self.log(f"Đã gửi xác thực ({button_name}). Đang đợi kết nối...", "success")
+                        else:
+                            self.log(f"Đã nhấn nút: {button_name}. Đang đợi kết nối...", "success")
                         max_wait_steps = _FORM_SUBMIT_WAIT_STEPS if is_form_submit else _QUICK_SUBMIT_WAIT_STEPS
                         step_delay = _FORM_SUBMIT_STEP_DELAY if is_form_submit else _QUICK_SUBMIT_STEP_DELAY
 

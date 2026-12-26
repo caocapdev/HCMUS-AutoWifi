@@ -633,7 +633,7 @@ class AwingPortal(BasePortal):
                                 }
                                 mBehind.submit();
                                 result.status = "clicked";
-                                result.buttonClicked = "Bypass MikroTik";
+                                result.buttonClicked = "Form MikroTik";
                                 return result;
                             } catch(e) {}
                         }
