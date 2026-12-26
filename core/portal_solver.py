@@ -13,8 +13,8 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-from core.config import config
-from core.network_checker import get_wifi_info
+from core.config import config, save_debug_artifact
+from core.network_checker import get_wifi_info, check_internet_fast
 from core.portals import find_portal_strategy, BasePortal
 
 # NCSI probe constants
@@ -22,7 +22,8 @@ _NCSI_URL = "http://www.msftconnecttest.com/connecttest.txt"
 _NCSI_EXPECTED = "Microsoft Connect Test"
 
 # Browser automation timing constants
-_MAX_BROWSER_DURATION = 35
+_MAX_BROWSER_DURATION = 20
+_NO_REDIRECT_ABORT_SEC = 8
 _FORM_SUBMIT_WAIT_STEPS = 6
 _QUICK_SUBMIT_WAIT_STEPS = 1
 _FORM_SUBMIT_STEP_DELAY = 0.5
@@ -43,6 +44,25 @@ def find_system_browser() -> str:
             return p
     return None
 
+def _kill_proc_tree(proc):
+    """Terminates the browser and all child processes so none linger on the lock screen."""
+    if not proc:
+        return
+    try:
+        if proc.poll() is None:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=1)
+    except Exception:
+        pass
+
 def find_available_port() -> int:
     """Finds an unused TCP port for remote debugging."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -61,6 +81,12 @@ class PortalSolver:
     def __init__(self, log_callback=None):
         self.log = log_callback or (lambda msg, tag="info": print(f"[{tag.upper()}] {msg}"))
         self._lock = threading.Lock()
+
+    def _get_max_browser_duration(self) -> int:
+        try:
+            return max(5, int(config.get("max_browser_duration", _MAX_BROWSER_DURATION)))
+        except (TypeError, ValueError):
+            return _MAX_BROWSER_DURATION
 
     def solve(self, portal_url: str = None) -> dict:
         if not self._lock.acquire(blocking=False):
@@ -88,101 +114,121 @@ class PortalSolver:
         # Discover portal landing URL
         session = requests.Session()
         session.verify = False
-        session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+        session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+        })
         landing_url, page_html = target_url, ""
-        try:
-            resp = session.get(target_url, timeout=2.5, allow_redirects=True, verify=False)
-            landing_url, page_html = resp.url, resp.text
-        except Exception:
-            pass
+        for attempt in range(2):
+            try:
+                resp = session.get(target_url, timeout=2.5, allow_redirects=True, verify=False)
+                if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
+                    resp.encoding = "utf-8"
+                landing_url, page_html = resp.url, resp.text
+                if page_html and "msftconnecttest" not in landing_url.lower():
+                    break
+            except Exception:
+                pass
+            if attempt == 0:
+                time.sleep(0.8)
+
+        if config.get("debug_mode", False) and page_html:
+            dbg_id = time.strftime("%Y%m%d_%H%M%S")
+            save_debug_artifact(dbg_id, "01_landing.html", page_html)
+            save_debug_artifact(dbg_id, "00_meta.txt", f"target_url={target_url}\nlanding_url={landing_url}\n")
+            self.log(f"Debug: đã xuất portal vào debug_logs/{dbg_id}/", "info")
 
         portal_strategy = find_portal_strategy(landing_url, page_html)
         self.log(f"Nhận diện: {portal_strategy.name}", "info")
 
-        is_awing = "awing" in portal_strategy.name.lower()
-        if is_awing:
-            return self._solve_concurrent(session, landing_url, page_html, portal_strategy)
+        if self.verify_internet(1.0):
+            return self._build_success_result(portal_strategy.name)
 
-        # Sequential HTTP fast-path
+        target = landing_url or target_url
+        mode = config.get("solver_mode", "both")
+
+        if mode == "http_only":
+            res = self._run_http(session, target, page_html, portal_strategy)
+            return res or {"success": False, "message": "HTTP chưa kết nối được Internet."}
+
+        if mode == "browser_only":
+            res = self._run_browser(target, portal_strategy)
+            if res and res.get("success"):
+                return self._build_success_result(portal_strategy.name, via="Trình duyệt")
+            return res
+
+        if mode == "http_then_browser":
+            res = self._run_http(session, target, page_html, portal_strategy)
+            if res:
+                return res
+            res_b = self._run_browser(target, portal_strategy)
+            if res_b and res_b.get("success"):
+                return self._build_success_result(portal_strategy.name, via="Trình duyệt")
+            return res_b
+
+        return self._solve_concurrent(session, target, page_html, portal_strategy)
+
+    def _run_http(self, session, landing_url: str, page_html: str, strategy: BasePortal,
+                  stop_event: threading.Event = None):
         try:
-            res_http = portal_strategy.solve_http(session, landing_url, page_html)
-            if res_http and res_http.get("success"):
-                self.log(res_http.get("message", "Xác thực API thành công"), "success")
-                time.sleep(0.3)
-                if self.verify_internet(0.8):
-                    return self._build_success_result(portal_strategy.name)
+            res = strategy.solve_http(session, landing_url, page_html)
+            if stop_event and stop_event.is_set():
+                return None
+            if res and res.get("success"):
+                self.log(res.get("message", "Đã gửi xác thực HTTP"), "info")
+                for step in range(8):
+                    if stop_event and stop_event.is_set():
+                        return None
+                    time.sleep(0.2 if step == 0 else 0.4)
+                    if self.verify_internet(1.0):
+                        return self._build_success_result(strategy.name, via="HTTP") if not stop_event else {"success": True}
+            elif res and res.get("message") and not stop_event:
+                self.log(res["message"], "warning")
         except Exception as e:
-            self.log(f"API chưa hoàn tất ({e}), chuyển sang trình duyệt...", "warning")
+            if not stop_event:
+                self.log(f"HTTP lỗi: {e}", "warning")
+        return None
 
-        # Step 3: Headless Browser Automation via CDP
-        # Fallback: browser automation via CDP
+    def _run_browser(self, landing_url: str, strategy: BasePortal, stop_event: threading.Event = None) -> dict:
         browser_exe = find_system_browser()
         if not browser_exe:
             return {"success": False, "message": "Không tìm thấy Edge hoặc Chrome trên hệ thống."}
-
         self.log(f"Khởi chạy trình duyệt: {os.path.basename(browser_exe)}", "info")
-        return self._solve_with_browser(browser_exe, target_url, portal_strategy)
+        return self._solve_with_browser(browser_exe, landing_url, strategy, stop_event=stop_event)
 
     def _solve_concurrent(self, session, landing_url: str, page_html: str, strategy: BasePortal) -> dict:
-        """
-        Races direct-HTTP fast path against browser automation in parallel.
-        For AWING portals: the HTTP path tries to extract & submit the hidden
-        MikroTik form directly; the browser path clicks through the UI.
-        Whichever succeeds first wins; the other is abandoned.
-        """
-        browser_exe = find_system_browser()
-        done_event = threading.Event()   # set by whichever thread wins
-        result_holder = [None]           # [0] = winning result dict
+        done_event = threading.Event()
+        win_lock = threading.Lock()
+        result_holder = [None]
 
-        # --- HTTP worker ---
-        def _http_worker():
-            try:
-                self.log("Thử kết nối trực tiếp HTTP...", "info")
-                res = strategy.solve_http(session, landing_url, page_html)
+        def _claim_win(via: str = None) -> bool:
+            with win_lock:
                 if done_event.is_set():
-                    return
-                if res and res.get("success"):
-                    self.log(res.get("message", "Đã gửi xác thực HTTP"), "info")
-                    for _ in range(4):
-                        if done_event.is_set():
-                            return
-                        time.sleep(0.4)
-                        if self.verify_internet(0.8):
-                            result_holder[0] = self._build_success_result(strategy.name)
-                            done_event.set()
-                            return
-            except Exception:
-                pass
+                    return False
+                result_holder[0] = self._build_success_result(strategy.name, via=via)
+                done_event.set()
+                return True
 
-        # --- Browser worker ---
+        def _http_worker():
+            res = self._run_http(session, landing_url, page_html, strategy, stop_event=done_event)
+            if res and res.get("success"):
+                _claim_win("HTTP")
+
         def _browser_worker():
-            if not browser_exe:
-                return
-            try:
-                self.log(f"Khởi chạy trình duyệt: {os.path.basename(browser_exe)}", "info")
-                res = self._solve_with_browser(browser_exe, landing_url, strategy,
-                                               stop_event=done_event)
-                if not done_event.is_set() and res and res.get("success"):
-                    result_holder[0] = res
-                    done_event.set()
-            except Exception:
-                pass
+            res = self._run_browser(landing_url, strategy, stop_event=done_event)
+            if res and res.get("success"):
+                _claim_win("Trình duyệt")
 
-        http_t = threading.Thread(target=_http_worker, daemon=True)
-        browser_t = threading.Thread(target=_browser_worker, daemon=True)
+        threading.Thread(target=_http_worker, daemon=True).start()
+        threading.Thread(target=_browser_worker, daemon=True).start()
 
-        http_t.start()
-        browser_t.start()
-
-        # Wait up to _MAX_BROWSER_DURATION + 5s for either to finish
-        done_event.wait(timeout=_MAX_BROWSER_DURATION + 5)
+        done_event.wait(timeout=self._get_max_browser_duration() + 5)
 
         if result_holder[0]:
             return result_holder[0]
 
-        # Final check in case both threads finished just after the timeout
-        if self.verify_internet(1.0):
-            return self._build_success_result(strategy.name)
+        if self.verify_internet(1.2):
+            _claim_win()
+            return result_holder[0]
 
         return {"success": False, "message": "Đã thử HTTP và trình duyệt nhưng chưa kết nối được Internet."}
 
@@ -203,6 +249,7 @@ class PortalSolver:
                 json.dump({
                     "edge_automatic_https": 0,
                     "https_only_mode_enabled": False,
+                    "https_first_balanced_mode_enabled": False,
                     "profile": {"password_manager_enabled": False},
                     "safebrowsing": {"enabled": False}
                 }, f)
@@ -214,6 +261,10 @@ class PortalSolver:
             f"--remote-debugging-port={port}",
             "--remote-allow-origins=*",
             f"--user-data-dir={temp_dir}",
+            "--guest",
+            "--auth-server-allowlist=_",
+            "--auth-schemes=",
+            "--disable-signin-promo",
             "--no-first-run",
             "--no-default-browser-check",
             "--test-type",
@@ -226,6 +277,7 @@ class PortalSolver:
         if headless:
             args.append("--headless=new")
 
+        disabled_features = ["msImplicitSignin", "msAccountConsistency"]
         if ignore_ssl:
             args.extend([
                 "--ignore-certificate-errors",
@@ -235,6 +287,12 @@ class PortalSolver:
                 "--allow-running-insecure-content",
                 "--disable-web-security",
                 "--https-upgrades-enabled=false"
+            ])
+            # Disable Edge HTTPS-First so HTTP-only portals are not blocked in Guest mode
+            disabled_features.extend([
+                "AutomaticHttps", "msAutomaticHttps", "HttpsUpgrades",
+                "HttpsFirstMode", "HttpsFirstModeV2", "HttpsFirstBalancedModeAutoEnable",
+                "InsecureDownloadWarnings", "MixedContentAutoupgrade"
             ])
 
         if speed_opt:
@@ -249,9 +307,16 @@ class PortalSolver:
                 "--disable-component-update",
                 "--disable-domain-reliability",
                 "--disable-client-side-phishing-detection",
-                "--disable-features=AutomaticHttps,HttpsUpgrades,InsecureDownloadWarnings,MixedContentAutoupgrade,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,CalculateNativeWinOcclusion,InterestFeedContentSuggestions",
                 "--mute-audio"
             ])
+            disabled_features.extend([
+                "Translate", "OptimizationHints", "MediaRouter",
+                "DialMediaRouteProvider", "CalculateNativeWinOcclusion",
+                "InterestFeedContentSuggestions"
+            ])
+
+        args.append(f"--disable-features={','.join(dict.fromkeys(disabled_features))}")
+        args.append("about:blank")
 
         proc, ws = None, None
         try:
@@ -271,6 +336,8 @@ class PortalSolver:
             json_url = f"http://127.0.0.1:{port}/json/list"
             targets = None
             for _ in range(30):
+                if stop_event and stop_event.is_set():
+                    return {"success": False}
                 time.sleep(0.1)
                 try:
                     with urllib.request.urlopen(json_url, timeout=0.25) as resp:
@@ -298,6 +365,8 @@ class PortalSolver:
 
                 deadline = time.time() + timeout
                 while time.time() < deadline:
+                    if stop_event and stop_event.is_set():
+                        return {}
                     try:
                         raw = ws.recv()
                         if raw:
@@ -317,30 +386,48 @@ class PortalSolver:
 
             _cdp_call("Page.navigate", {"url": target_url})
             start_time = time.time()
+            max_duration = self._get_max_browser_duration()
             js_script = strategy.get_browser_script()
+            late_http_tried = False
             time.sleep(0.5)
 
-            while time.time() - start_time < _MAX_BROWSER_DURATION:
-                # Abort early if the concurrent HTTP path already succeeded
+            while time.time() - start_time < max_duration:
                 if stop_event and stop_event.is_set():
-                    return {"success": False, "message": "Kết nối HTTP thành công."}
+                    return {"success": False}
 
-                if self.verify_internet(timeout=0.4):
-                    return self._build_success_result(strategy.name)
+                if self.verify_internet(timeout=0.8):
+                    return {"success": True}
 
-                # Dynamically detect redirect to AWING portal
-                # Dynamically switch to AWING if redirected
+                # Dynamically switch to AWING if redirected and try HTTP fast-path on the new URL
                 try:
                     cur_url_res = _cdp_call("Runtime.evaluate", {
                         "expression": "window.location.href + ' ' + (document.title || '')",
                         "returnByValue": True
                     }, timeout=1.0)
-                    cur_info = cur_url_res.get("result", {}).get("result", {}).get("value", "").lower()
-                    if "awing" not in strategy.name.lower() and any(k in cur_info for k in ["awing", "186.186.", "wi-fi | awing"]):
+                    cur_raw = cur_url_res.get("result", {}).get("result", {}).get("value", "") or ""
+                    cur_info = cur_raw.lower()
+                    cur_href = cur_raw.split(" ", 1)[0]
+                    if "awing" not in strategy.name.lower() and any(k in cur_info for k in ["awing", "186.186.", "wi-fi | awing", "network-auth.com"]):
                         from core.portals.awing import AwingPortal
                         strategy = AwingPortal()
                         js_script = strategy.get_browser_script()
                         self.log(f"Nhận diện: {strategy.name}", "info")
+                        if not late_http_tried and cur_href.startswith("http"):
+                            late_http_tried = True
+                            def _late_http(u=cur_href, st=strategy):
+                                try:
+                                    s = requests.Session()
+                                    s.verify = False
+                                    res = st.solve_http(s, u, "")
+                                    if res and res.get("success"):
+                                        self.log(res.get("message", "Đã gửi xác thực HTTP"), "info")
+                                except Exception:
+                                    pass
+                            threading.Thread(target=_late_http, daemon=True).start()
+                    elif (time.time() - start_time >= _NO_REDIRECT_ABORT_SEC
+                          and (not cur_href or cur_href.startswith("about:") or "msftconnecttest.com" in cur_info)):
+                        self.log("Trình duyệt không chuyển hướng được portal, hủy để thử lại.", "warning")
+                        break
                 except Exception:
                     pass
 
@@ -397,9 +484,11 @@ class PortalSolver:
                         step_delay = _FORM_SUBMIT_STEP_DELAY if is_form_submit else _QUICK_SUBMIT_STEP_DELAY
 
                         for _ in range(max_wait_steps):
+                            if stop_event and stop_event.is_set():
+                                return {"success": False}
                             time.sleep(step_delay)
-                            if self.verify_internet(timeout=0.4):
-                                return self._build_success_result(strategy.name)
+                            if self.verify_internet(timeout=0.8):
+                                return {"success": True}
                     elif status == "advanced_state":
                         # State machine advanced (e.g. AWING completeAd) – loop back fast
                         time.sleep(0.15)
@@ -412,7 +501,7 @@ class PortalSolver:
                 time.sleep(0.25)
 
             if self.verify_internet(timeout=1.0):
-                return self._build_success_result(strategy.name)
+                return {"success": True}
 
             return {"success": False, "message": "Đã bấm nút kết nối nhưng chưa nhận được tín hiệu Internet."}
 
@@ -423,28 +512,19 @@ class PortalSolver:
             if ws:
                 try: ws.close()
                 except Exception: pass
-            if proc:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1)
-                except Exception:
-                    try: proc.kill()
-                    except Exception: pass
+            _kill_proc_tree(proc)
             if os.path.exists(temp_dir):
                 threading.Thread(target=shutil.rmtree, args=(temp_dir,), kwargs={"ignore_errors": True}, daemon=True).start()
 
-    def verify_internet(self, timeout: float = 0.8) -> bool:
-        """Lightweight ultra-fast probe directly to NCSI without full overhead."""
-        try:
-            r = requests.get(_NCSI_URL, timeout=timeout, allow_redirects=False, verify=False)
-            return r.status_code == 200 and r.text.strip() == _NCSI_EXPECTED
-        except Exception:
-            return False
+    def verify_internet(self, timeout: float = 1.2) -> bool:
+        """Multi-probe internet check avoiding false negatives on NCSI blips."""
+        return check_internet_fast(timeout=max(timeout, 0.8))
 
-    def _build_success_result(self, portal_name: str) -> dict:
+    def _build_success_result(self, portal_name: str, via: str = None) -> dict:
         wifi = get_wifi_info()
         ssid = wifi.get("ssid", "Wi-Fi")
         config.increment_logins(ssid)
-        msg = f"Kết nối Internet thành công: {ssid} - {portal_name}!"
+        suffix = f" ({via})" if via else ""
+        msg = f"Kết nối Internet thành công: {ssid} - {portal_name}{suffix}!"
         self.log(msg, "success")
-        return {"success": True, "message": msg, "ssid": ssid}
+        return {"success": True, "message": msg, "ssid": ssid, "via": via}

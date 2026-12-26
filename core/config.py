@@ -2,7 +2,7 @@ import os
 import json
 import sys
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 AUTHOR_URL = "https://caocap.dev"
 GITHUB_REPO_URL = "https://github.com/caocapdev/HCMUS-AutoWifi"
 
@@ -12,11 +12,16 @@ DEFAULT_CONFIG = {
     "startup_mode": "task",
     "auto_login_enabled": True,
     "auto_connect_open_portals": True,
+    "solver_mode": "both",
     "check_interval": 1,
     "scan_open_cooldown": 5,
+    "max_browser_duration": 20,
+    "max_portal_attempts": 2,
+    "failed_ssid_cooldown": 120,
     "headless": True,
     "ignore_ssl_errors": True,
     "browser_speed_optimization": True,
+    "debug_mode": False,
     "notifications": False,
     "close_to_tray": True,
     "portal_redirect_url": "http://www.msftconnecttest.com/redirect",
@@ -78,5 +83,27 @@ class ConfigManager:
         self.data["last_login_time"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.data["last_ssid"] = ssid
         self.save()
+
+def save_debug_artifact(session_dir: str, filename: str, content: str):
+    if not config.get("debug_mode", False) or not content:
+        return
+    try:
+        folder = os.path.join(get_app_dir(), "debug_logs", session_dir)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, filename), "w", encoding="utf-8", errors="replace") as f:
+            f.write(content)
+    except Exception:
+        pass
+
+def append_debug_log(line: str):
+    if not config.get("debug_mode", False):
+        return
+    try:
+        folder = os.path.join(get_app_dir(), "debug_logs")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "autowifi.log"), "a", encoding="utf-8", errors="replace") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
 
 config = ConfigManager()

@@ -3,7 +3,9 @@ import urllib.parse
 from typing import Optional, Dict, Any
 import requests
 from bs4 import BeautifulSoup
+from core.config import config, save_debug_artifact
 from core.portals.base import BasePortal
+from core.portals.wimesh_spa import resolve_wimesh_spa_redirect
 
 class AwingPortal(BasePortal):
     """Strategy for AWING Connect Wi-Fi portals."""
@@ -31,36 +33,167 @@ class AwingPortal(BasePortal):
         return 'name="username"' in lower_html and 'value="awing' in lower_html
 
     @staticmethod
-    def _follow_html_redirects(session: requests.Session, resp, headers: Optional[Dict[str, str]] = None, max_hops: int = 3):
-        """Follow meta-refresh or JS location redirects that requests doesn't follow automatically."""
+    def _is_final_auth_form(form) -> bool:
+        name = (form.get("name") or "").lower()
+        fid = (form.get("id") or "").lower()
+        action = (form.get("action") or "").lower()
+        if fid == "frmlogin" or name in ("mikrotik", "extreme", "ciscomeraki"):
+            return True
+        if any(k in action for k in (":880/cgi-bin/hslogin.cgi", "network-auth.com", ":3990", "/logon", "/splash/grant")):
+            return True
+        u_in = form.find("input", {"name": "username"})
+        return bool(u_in and "awing" in (u_in.get("value") or "").lower())
+
+    @classmethod
+    def _follow_html_redirects(cls, session: requests.Session, resp, headers: Optional[Dict[str, str]] = None, max_hops: int = 4):
+        """Follow meta-refresh, JS location redirects, and router auto-submit redirect forms."""
         for _ in range(max_hops):
             if not resp or not getattr(resp, "text", None):
                 break
             html, cur_url = resp.text, resp.url
-            redir = None
             soup = BeautifulSoup(html, "html.parser")
+
+            # 1. Auto-submit gateway redirect form (MikroTik often includes both sendin and redirect forms)
+            redirected = False
+            for form in soup.find_all("form"):
+                if cls._is_final_auth_form(form):
+                    continue
+                action = (form.get("action") or "").strip()
+                if not action:
+                    continue
+                next_url = urllib.parse.urljoin(cur_url, action)
+                fname = (form.get("name") or "").lower()
+                cur_host = urllib.parse.urlparse(cur_url).netloc
+                next_host = urllib.parse.urlparse(next_url).netloc
+                is_redirect_form = fname == "redirect" or (next_host and next_host != cur_host)
+                if next_url != cur_url and is_redirect_form:
+                    data = {inp.get("name"): inp.get("value", "") for inp in form.find_all("input") if inp.get("name")}
+                    method = (form.get("method") or "post").lower()
+                    try:
+                        resp = session.get(next_url, params=data, headers=headers, timeout=3.5, allow_redirects=True) if method == "get" else session.post(next_url, data=data, headers=headers, timeout=3.5, allow_redirects=True)
+                        redirected = True
+                        break
+                    except Exception as exc:
+                        resp._redirect_error = f"redirect {method.upper()} {next_url} lỗi: {exc}"
+                        return resp
+            if redirected:
+                continue
+
+            # 2. Meta-refresh or JS location redirect
+            redir = None
             meta = soup.find("meta", attrs={"http-equiv": re.compile(r"refresh", re.I)})
             if meta and meta.get("content"):
-                m = re.search(r"""url=['"]?([^'">\s]+)""", meta["content"], re.I)
+                m = re.search(r"""url\s*=\s*['"]?([^'">\s]+)""", meta["content"], re.I)
                 if m:
                     redir = m.group(1).strip()
             if not redir:
-                m = re.search(r"""(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]""", html, re.I)
+                m = (
+                    re.search(r"""(?:window\.|document\.|top\.|self\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]""", html, re.I)
+                    or re.search(r"""location\.(?:replace|assign)\s*\(\s*['"]([^'"]+)['"]\s*\)""", html, re.I)
+                )
                 if m:
                     redir = m.group(1).strip()
+            if not redir:
+                iframe = soup.find("iframe", src=True)
+                if iframe and iframe["src"].strip().startswith("http"):
+                    redir = iframe["src"].strip()
+            if not redir:
+                for sc in soup.find_all("script"):
+                    stxt = sc.string or sc.get_text() or ""
+                    m_url = re.search(r"""https?://[^\s"'<>\\]+(?:awingconnect\.vn|awing\.vn|iwifipro\.vn)[^\s"'<>\\]*""", stxt, re.I)
+                    if m_url:
+                        redir = m_url.group(0).strip()
+                        break
             if not redir:
                 break
             try:
                 next_url = urllib.parse.urljoin(cur_url, redir)
                 if next_url == cur_url:
                     break
-                resp = session.get(next_url, headers=headers, timeout=3.0, allow_redirects=True)
-            except Exception:
+                resp = session.get(next_url, headers=headers, timeout=3.5, allow_redirects=True)
+            except Exception as exc:
+                resp._redirect_error = f"redirect GET {redir} lỗi: {exc}"
                 break
         return resp
 
+    @staticmethod
+    def _fetch_awing_spa_form_html(session: requests.Session, portal_url: str, html: str) -> tuple[Optional[str], str]:
+        """Emulates AWING SPA (`VerifyUrl` -> `GetCustomer` -> `GetCampaignHtml` -> `Analytic/Send`) to extract `#frmLogin`."""
+        parsed = urllib.parse.urlparse(portal_url)
+        if not parsed.netloc:
+            return None, "URL portal thiếu domain"
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        is_awing_spa = any(k in portal_url.lower() or k in (html or "").lower() for k in ("awingconnect.vn", "awing.vn", "/home/verifyurl", "awingstatemachine"))
+        if not is_awing_spa:
+            return None, ""
+
+        req_headers = {
+            "Origin": origin,
+            "Referer": portal_url,
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        try:
+            r_verify = session.post(f"{origin}/Home/VerifyUrl", data="", headers=req_headers, timeout=3.5)
+            if not r_verify.ok and parsed.query:
+                r_verify = session.post(f"{origin}/Home/VerifyUrl?{parsed.query}", data="", headers=req_headers, timeout=3.5)
+            if not r_verify.ok:
+                return None, f"AWING VerifyUrl HTTP {r_verify.status_code} tại {portal_url}"
+            ctx_dto = r_verify.json()
+            if config.get("debug_mode", False):
+                import json as _json
+                save_debug_artifact("awing_spa", "verify_url.json", _json.dumps(ctx_dto, indent=2, ensure_ascii=False))
+            captive_ctx = ctx_dto.get("captiveContext") or {}
+            form_html = captive_ctx.get("contentAuthenForm") or ""
+
+            if not form_html:
+                try:
+                    r_cust = session.post(f"{origin}/Content/GetCustomer", json=ctx_dto, headers=req_headers, timeout=3.0)
+                    if r_cust.ok:
+                        ctx_dto = r_cust.json()
+                        captive_ctx = ctx_dto.get("captiveContext") or {}
+                        form_html = captive_ctx.get("contentAuthenForm") or form_html
+                except Exception:
+                    pass
+
+            if not form_html:
+                campaign_data = captive_ctx.get("campaignData") or {}
+                if campaign_data.get("campaignId") != -1:
+                    r_camp = session.post(
+                        f"{origin}/Content/GetCampaignHtml",
+                        json={
+                            "captiveContextDTO": ctx_dto,
+                            "updateCustomerFlag": False,
+                            "customer": captive_ctx.get("customer") or {},
+                        },
+                        headers=req_headers,
+                        timeout=3.0,
+                    )
+                    if r_camp.ok:
+                        ctx_dto = r_camp.json()
+                        captive_ctx = ctx_dto.get("captiveContext") or {}
+                        form_html = captive_ctx.get("contentAuthenForm") or ""
+                    else:
+                        return None, f"AWING GetCampaignHtml HTTP {r_camp.status_code}"
+
+            if not form_html:
+                return None, f"AWING không trả về contentAuthenForm tại {portal_url}"
+
+            try:
+                session.post(
+                    f"{origin}/Analytic/Send",
+                    json={"captiveContextDTO": ctx_dto, "analyticType": "Authentication", "viewIndex": 0},
+                    headers=req_headers,
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
+
+            return form_html, ""
+        except Exception as e:
+            return None, f"Lỗi gọi AWING API: {e}"
+
     def solve_http(self, session: requests.Session, portal_url: str, html: str) -> Optional[Dict[str, Any]]:
-        """Fast-path HTTP login for Extreme Networks, Cisco Meraki, and MikroTik gateways."""
+        """Fast-path HTTP login for Extreme Networks, Cisco Meraki, MikroTik, and AWING SPA portals."""
         import time as _time
 
         parsed_url = urllib.parse.urlparse(portal_url)
@@ -72,22 +205,79 @@ class AwingPortal(BasePortal):
                 portal_url, html = resp.url, resp.text
                 parsed_url = urllib.parse.urlparse(portal_url)
                 qs = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=True)
-            except Exception:
-                pass
+            except Exception as e:
+                return {"success": False, "message": f"Không tải được portal HTTP: {e}"}
 
         soup = BeautifulSoup(html, "html.parser") if html else None
 
-        # Follow initial splash redirect
-        if soup and not soup.find("form") and ("network-auth.com" in portal_url or "splash" in portal_url or "186.186." in portal_url):
+        redir_err = ""
+        # Follow gateway meta/JS/redirect-form hops (e.g. MikroTik router -> AWING SPA)
+        if html:
             class _InitResp:
                 def __init__(self, u, t):
                     self.url, self.text = u, t
-            followed = self._follow_html_redirects(session, _InitResp(portal_url, html), max_hops=2)
+            followed = self._follow_html_redirects(session, _InitResp(portal_url, html), max_hops=3)
+            redir_err = getattr(followed, "_redirect_error", "")
             if followed and followed.url != portal_url:
                 portal_url, html = followed.url, followed.text
                 parsed_url = urllib.parse.urlparse(portal_url)
                 qs = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=True)
                 soup = BeautifulSoup(html, "html.parser")
+
+        # Resolve Wi-Mesh React gateway (`const wifiInfo=...`) to target AWING/iWifiPro URL
+        wimesh_err = ""
+        if html and "wifiInfo" in html:
+            next_url, next_html, wimesh_err = resolve_wimesh_spa_redirect(session, portal_url, html)
+            if next_url and next_html is not None:
+                portal_url, html = next_url, next_html
+                followed2 = self._follow_html_redirects(session, _InitResp(portal_url, html), max_hops=2)
+                if followed2 and followed2.url != portal_url:
+                    portal_url, html = followed2.url, followed2.text
+                parsed_url = urllib.parse.urlparse(portal_url)
+                qs = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=True)
+                soup = BeautifulSoup(html, "html.parser")
+
+        spa_err = ""
+        # If AWING SPA shell has no #frmLogin yet, call VerifyUrl / GetCampaignHtml APIs directly
+        if not soup or not (soup.find("form", id="frmLogin") or soup.find("form", {"name": "mikrotik"}) or soup.find("form", {"name": "extreme"}) or soup.find("form", {"name": "ciscoMeraki"})):
+            spa_form_html, spa_err = self._fetch_awing_spa_form_html(session, portal_url, html)
+            if spa_form_html:
+                soup = BeautifulSoup(spa_form_html, "html.parser")
+                html = f"{html}\n{spa_form_html}"
+
+        # 0. iWifiPro / S-WiFi (e.g. wimesh.iwifipro.vn for Wi-Mesh Rescue KTX)
+        if html and any(k in portal_url.lower() or k in html.lower() for k in ("iwifipro", "swifi_login_hotspot", "type_ap = 'mikrotik'")):
+            try:
+                m_user = re.search(r"""var\s+username\s*=\s*['"]([^'"]+)['"]""", html) or re.search(r'"username"\s*:\s*"([^"]+)"', html)
+                m_pass = re.search(r"""var\s+password\s*=\s*['"]([^'"]+)['"]""", html) or re.search(r'"password"\s*:\s*"([^"]+)"', html)
+                login_action = (
+                    qs.get("link-login-only", [None])[0]
+                    or qs.get("login-link", [None])[0]
+                )
+                if not login_action:
+                    srv = qs.get("server-address", [None])[0]
+                    if srv:
+                        login_action = f"http://{srv.split(':')[0]}/login"
+                if not login_action:
+                    m_ref = re.search(r"""var\s+referrer\s*=\s*['"]([^'"]+)['"]""", html)
+                    if m_ref:
+                        login_action = urllib.parse.urljoin(m_ref.group(1), "/login")
+
+                if m_user and m_pass and login_action:
+                    dst_url = qs.get("link-orig", [None])[0] or f"{parsed_url.scheme}://{parsed_url.netloc}/"
+                    session.post(
+                        urllib.parse.unquote(login_action),
+                        data={
+                            "username": m_user.group(1),
+                            "password": m_pass.group(1),
+                            "dst": dst_url,
+                            "Submit": "",
+                        },
+                        timeout=3.5,
+                    )
+                    return {"success": True, "message": f"Gửi xác thực iWifiPro MikroTik HTTP: {m_user.group(1)}"}
+            except Exception:
+                pass
 
         # 1. Extreme Networks
         try:
@@ -111,12 +301,26 @@ class AwingPortal(BasePortal):
                     "Origin": f"{parsed_url.scheme}://{parsed_url.netloc}" if parsed_url.netloc else "http://v1.awingconnect.vn",
                     "Referer": portal_url,
                     "Content-Type": "application/x-www-form-urlencoded",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 }
                 session.post(action, data=post_data, headers=headers, timeout=3.5)
                 return {"success": True, "message": f"Gửi xác thực Extreme Networks HTTP: {hs_server}"}
         except Exception:
             pass
+
+        def _submit_form(form_el, fallback_action: str = "", defaults: Optional[Dict[str, str]] = None, extra_headers: Optional[Dict[str, str]] = None):
+            act = form_el.get("action") or fallback_action
+            if not act:
+                return None
+            if not act.startswith("http"):
+                act = urllib.parse.urljoin(portal_url, act)
+            fdata = {inp.get("name"): inp.get("value", "") for inp in form_el.find_all("input") if inp.get("name")}
+            if defaults:
+                for dk, dv in defaults.items():
+                    fdata.setdefault(dk, dv)
+            meth = (form_el.get("method") or "post").lower()
+            hdrs = extra_headers or ({"Origin": f"{parsed_url.scheme}://{parsed_url.netloc}", "Referer": portal_url} if parsed_url.netloc else {"Referer": portal_url})
+            r_sub = session.get(act, params=fdata, headers=hdrs, timeout=3.5) if meth == "get" else session.post(act, data=fdata, headers=hdrs, timeout=3.5)
+            return r_sub, fdata
 
         # 2. Cisco Meraki (Sign-on & Click-Through Grant)
         try:
@@ -131,7 +335,7 @@ class AwingPortal(BasePortal):
                     if m: base_grant = urllib.parse.unquote(m.group(1))
 
             origin = f"{parsed_url.scheme}://{parsed_url.netloc}" if parsed_url.netloc else "https://v2.awingconnect.vn"
-            headers = {"Origin": origin, "Referer": portal_url, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+            headers = {"Origin": origin, "Referer": portal_url}
 
             # 2a. Meraki Sign-on URL
             if direct_login and ("network-auth.com" in direct_login or "splash" in direct_login):
@@ -153,40 +357,37 @@ class AwingPortal(BasePortal):
                     m_action = m_form.get("action") or base_grant or direct_login or ""
                     m_name = (m_form.get("name") or "").lower()
                     if m_name == "ciscomeraki" or "network-auth.com" in m_action or "splash" in m_action:
-                        data = {inp.get("name"): inp.get("value", "") for inp in m_form.find_all("input") if inp.get("name")}
-                        m_method = (m_form.get("method") or "POST").upper()
-
-                        if data.get("username") and m_action.startswith("http"):
-                            r = session.post(m_action, data=data, headers=headers, timeout=3.5)
-                            self._follow_html_redirects(session, r, headers=headers)
-                            return {"success": True, "message": f"Gửi xác thực Cisco Meraki HTTP: {data.get('username')}"}
-                        elif "grant" in m_action or "network-auth.com" in m_action or m_action.startswith("http"):
-                            data.setdefault("continue_url", "http://v1.awingconnect.vn/Success")
-                            data.setdefault("duration", "7200")
-                            r = session.get(m_action, params=data, headers=headers, timeout=3.5) if m_method == "GET" else session.post(m_action, data=data, headers=headers, timeout=3.5)
-                            self._follow_html_redirects(session, r, headers=headers)
-                            return {"success": True, "message": "Gửi xác thực Cisco Meraki Grant HTTP"}
+                        if m_action.startswith("http"):
+                            has_user = bool((m_form.find("input", {"name": "username"}) or {}).get("value"))
+                            defaults = None if has_user else {"continue_url": "http://v1.awingconnect.vn/Success", "duration": "7200"}
+                            res_sub = _submit_form(m_form, m_action, defaults=defaults, extra_headers=headers)
+                            if res_sub:
+                                r, sub_data = res_sub
+                                self._follow_html_redirects(session, r, headers=headers)
+                                msg = f"Gửi xác thực Cisco Meraki HTTP: {sub_data.get('username')}" if sub_data.get("username") else "Gửi xác thực Cisco Meraki Grant HTTP"
+                                return {"success": True, "message": msg}
         except Exception:
             pass
 
         # 3. MikroTik
         try:
             if soup:
-                form = soup.find("form", {"name": "mikrotik"}) or (soup.find("form", id="frmLogin") if "186.186." in portal_url else None)
+                form = soup.find("form", {"name": "mikrotik"}) or soup.find("form", id="frmLogin")
                 if form:
-                    action = form.get("action") or "http://186.186.0.1/login"
+                    fallback_act = qs.get("login_url", [None])[0] or (f"{parsed_url.scheme}://{parsed_url.netloc}/login" if "186.186." in portal_url else "")
+                    action = form.get("action") or fallback_act
                     form_name = (form.get("name") or "").lower()
-                    if form_name == "mikrotik" or "186.186." in action or "186.186." in portal_url:
-                        if not action.startswith("http"):
-                            action = urllib.parse.urljoin(portal_url, action)
-                        data = {inp.get("name"): inp.get("value", "") for inp in form.find_all("input") if inp.get("name")}
-                        if data.get("username"):
-                            method = (form.get("method") or "post").lower()
-                            if method == "get":
-                                session.get(action, params=data, timeout=3.5)
-                            else:
-                                session.post(action, data=data, timeout=3.5)
-                            return {"success": True, "message": f"Gửi xác thực MikroTik HTTP: {data.get('username')}"}
+                    data = {inp.get("name"): inp.get("value", "") for inp in form.find_all("input") if inp.get("name")}
+                    is_mikrotik = (
+                        form_name == "mikrotik"
+                        or "186.186." in action
+                        or "186.186." in portal_url
+                        or (action.rstrip("/").endswith("/login") and data.get("username"))
+                        or (data.get("username", "").lower().startswith("awing") and ("dst" in data or "popup" in data))
+                    )
+                    if is_mikrotik and data.get("username") and action:
+                        _, sub_data = _submit_form(form, fallback_act)
+                        return {"success": True, "message": f"Gửi xác thực MikroTik HTTP: {sub_data.get('username')}"}
         except Exception:
             pass
 
@@ -198,20 +399,31 @@ class AwingPortal(BasePortal):
                     action = form.get("action") or ""
                     uamip_in = form.find("input", {"name": "uamip"})
                     if ":3990" in action or "/logon" in action or uamip_in or "uam" in action.lower():
-                        if not action.startswith("http"):
-                            action = urllib.parse.urljoin(portal_url, action)
                         data = {inp.get("name"): inp.get("value", "") for inp in form.find_all("input") if inp.get("name")}
                         if data.get("username") or data.get("response"):
-                            method = (form.get("method") or "get").lower()
-                            if method == "get":
-                                session.get(action, params=data, timeout=3.5)
-                            else:
-                                session.post(action, data=data, timeout=3.5)
-                            return {"success": True, "message": f"Gửi xác thực ChilliSpot/UAM HTTP: {data.get('username', 'awing')}"}
+                            _, sub_data = _submit_form(form)
+                            return {"success": True, "message": f"Gửi xác thực ChilliSpot/UAM HTTP: {sub_data.get('username', 'awing')}"}
         except Exception:
             pass
 
-        return None
+        if config.get("debug_mode", False):
+            import time as _t
+            dbg_id = f"awing_{int(_t.time())}"
+            save_debug_artifact(dbg_id, "portal.html", html or "")
+            save_debug_artifact(dbg_id, "meta.txt", f"portal_url={portal_url}\nspa_err={spa_err}\nredir_err={redir_err}\n")
+            if soup and parsed_url.netloc:
+                for idx, sc in enumerate(soup.find_all("script", src=True)):
+                    src = urllib.parse.urljoin(portal_url, sc["src"])
+                    try:
+                        r_js = session.get(src, timeout=2.5)
+                        r_js.encoding = "utf-8"
+                        save_debug_artifact(dbg_id, f"script_{idx}.js", f"// {src}\n{r_js.text}")
+                    except Exception:
+                        pass
+
+        title = soup.title.string.strip() if (soup and soup.title and soup.title.string) else ""
+        reason = spa_err or wimesh_err or redir_err or f"HTTP không tìm thấy form tại {portal_url} ({title or 'no title'})"
+        return {"success": False, "message": reason}
 
     def get_browser_script(self) -> str:
         """Universal browser automation script for AWING portals."""

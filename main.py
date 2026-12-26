@@ -22,10 +22,10 @@ from core.startup_manager import (
 from core.network_checker import (
     get_wifi_info,
     check_captive_portal,
+    check_internet_fast,
     get_known_wifi_profiles,
     scan_available_networks,
-    is_open_network,
-    get_available_open_networks,
+    get_switch_candidates,
     connect_to_wifi
 )
 from core.portal_solver import PortalSolver
@@ -34,6 +34,9 @@ from ui.main_window import MainWindow
 from ui.tray_icon import TrayIconManager
 
 SINGLE_INSTANCE_PORT = 49382
+_MAX_PORTAL_ATTEMPTS = 2
+_FAILED_SSID_COOLDOWN = 120
+_OFFLINE_SWITCH_STREAK = 3
 
 class AutoWifiApp:
     def __init__(self, start_in_tray=False):
@@ -44,6 +47,8 @@ class AutoWifiApp:
         self.last_scan_attempt_time = 0
         self._is_connecting_open = False
         self._failed_open_ssids = {}
+        self._portal_attempts = {}
+        self._offline_streak = 0
         self._last_connected_ssid = None
         self._stop_event = threading.Event()
 
@@ -118,6 +123,8 @@ class AutoWifiApp:
     def trigger_check_now(self):
         self.main_window.log("Kiểm tra kết nối mạng...", "info")
         self._failed_open_ssids.clear()
+        self._portal_attempts.clear()
+        self._offline_streak = 0
         self.last_scan_attempt_time = 0
         threading.Thread(target=self._check_network_once, daemon=True).start()
 
@@ -153,6 +160,8 @@ class AutoWifiApp:
         self.tray.update_status("working", "Khôi phục kết nối Wi-Fi sau Sleep...")
 
         self._failed_open_ssids.clear()
+        self._portal_attempts.clear()
+        self._offline_streak = 0
         self._is_connecting_open = False
         self.last_scan_attempt_time = 0
         self._last_connected_ssid = None
@@ -160,112 +169,144 @@ class AutoWifiApp:
         # Reinitialize Wi-Fi radio delay
         time.sleep(1.5)
 
+    def _purge_expired_failures(self, now: float):
+        cooldown = max(10, int(config.get("failed_ssid_cooldown", _FAILED_SSID_COOLDOWN)))
+        self._failed_open_ssids = {
+            k: v for k, v in self._failed_open_ssids.items()
+            if now - v < cooldown
+        }
+
     def _check_network_once(self):
-        wifi = get_wifi_info()
         captive = check_captive_portal()
+        wifi = get_wifi_info()
         self.main_window.update_network_status(wifi, captive)
         is_connected = wifi.get("connected", False)
         ssid = wifi.get("ssid", "")
+        ssid_key = ssid.strip().lower() if (is_connected and ssid) else ""
+        now = time.time()
+        self._purge_expired_failures(now)
 
         if is_connected and ssid:
             self._last_connected_ssid = ssid
-            self._failed_open_ssids.pop(ssid, None)
         else:
             self._last_connected_ssid = None
 
         if captive.get("has_internet"):
+            self._offline_streak = 0
+            if ssid_key:
+                self._failed_open_ssids.pop(ssid_key, None)
+                self._portal_attempts.pop(ssid_key, None)
             self.tray.update_status("online", f"Đã kết nối: {ssid or 'Wi-Fi'}")
-        elif captive.get("is_captive"):
-            self.tray.update_status("captive", f"Yêu cầu đăng nhập: {ssid or 'Wi-Fi'}")
-            now = time.time()
-            if config.get("auto_login_enabled", True) and not self.is_logging_in and not self._is_connecting_open:
-                if now - self.last_attempt_time >= 8:
-                    self.last_attempt_time = now
-                    self.main_window.log(f"Phát hiện '{ssid or 'Wi-Fi'}' yêu cầu đăng nhập portal.", "warning")
-                    threading.Thread(target=self._perform_login, args=(captive.get("portal_url", ""),), daemon=True).start()
-        else:
-            self.tray.update_status("offline", "Không có kết nối mạng")
-            now = time.time()
-            scan_cooldown = max(5, config.get("scan_open_cooldown", 12))
-            if (config.get("auto_connect_open_portals", True)
-                    and not self.is_logging_in
-                    and not self._is_connecting_open
-                    and not is_connected
-                    and (now - self.last_scan_attempt_time >= scan_cooldown)):
-                self.last_scan_attempt_time = now
-                threading.Thread(target=self._scan_and_connect_open_portal, daemon=True).start()
+            return
 
-    def _scan_and_connect_open_portal(self):
+        if captive.get("is_captive"):
+            self._offline_streak = 0
+            self.tray.update_status("captive", f"Yêu cầu đăng nhập: {ssid or 'Wi-Fi'}")
+            if not config.get("auto_login_enabled", True) or self.is_logging_in or self._is_connecting_open:
+                return
+
+            # Avoid hammering the same failing SSID while locked; switch Wi-Fi if available
+            if ssid_key and ssid_key in self._failed_open_ssids:
+                scan_cooldown = max(5, config.get("scan_open_cooldown", 12))
+                if config.get("auto_connect_open_portals", True) and (now - self.last_scan_attempt_time >= scan_cooldown):
+                    self.last_scan_attempt_time = now
+                    threading.Thread(target=self._scan_and_connect_open_portal, args=(True,), daemon=True).start()
+                return
+
+            if now - self.last_attempt_time >= 8:
+                self.last_attempt_time = now
+                self.main_window.log(f"Phát hiện '{ssid or 'Wi-Fi'}' yêu cầu đăng nhập portal.", "warning")
+                threading.Thread(target=self._perform_login, args=(captive.get("portal_url", ""),), daemon=True).start()
+            return
+
+        self.tray.update_status("offline", "Không có kết nối mạng")
+        scan_cooldown = max(5, config.get("scan_open_cooldown", 12))
+        if not config.get("auto_connect_open_portals", True) or self.is_logging_in or self._is_connecting_open:
+            return
+
+        if not is_connected:
+            self._offline_streak = 0
+            if now - self.last_scan_attempt_time >= scan_cooldown:
+                self.last_scan_attempt_time = now
+                threading.Thread(target=self._scan_and_connect_open_portal, args=(False,), daemon=True).start()
+        else:
+            # Wait a few ticks before switching off a connected Wi-Fi so brief DHCP blips settle
+            self._offline_streak += 1
+            if self._offline_streak >= _OFFLINE_SWITCH_STREAK and (now - self.last_scan_attempt_time >= scan_cooldown):
+                self._offline_streak = 0
+                if ssid_key:
+                    self._failed_open_ssids[ssid_key] = now
+                self.last_scan_attempt_time = now
+                threading.Thread(target=self._scan_and_connect_open_portal, args=(True,), daemon=True).start()
+
+    def _scan_and_connect_open_portal(self, allow_when_connected: bool = False):
         if self._is_connecting_open or self.is_logging_in:
             return
         self._is_connecting_open = True
         try:
+            if check_internet_fast(1.0):
+                return
+
             cur_wifi = get_wifi_info()
-            if cur_wifi.get("connected"):
+            if not allow_when_connected and cur_wifi.get("connected"):
                 return
 
             visible = scan_available_networks(trigger_active_scan=True)
             if not visible or not self.is_running:
                 return
 
+            # Re-verify after the 1.2s scan sleep so we never switch away from a newly working connection
+            cap_now = check_captive_portal()
+            if cap_now.get("has_internet"):
+                return
+
+            cur_wifi = get_wifi_info()
+            cur_ssid = cur_wifi.get("ssid", "") if cur_wifi.get("connected") else ""
+            cur_key = cur_ssid.strip().lower() if cur_ssid else ""
+            if not allow_when_connected and cur_wifi.get("connected"):
+                return
+
             now = time.time()
-            self._failed_open_ssids = {
-                k: v for k, v in self._failed_open_ssids.items()
-                if now - v < 60
-            }
+            self._purge_expired_failures(now)
+            excluded = set(self._failed_open_ssids.keys())
+            if cur_key:
+                excluded.add(cur_key)
 
             known_profiles = get_known_wifi_profiles()
-            known_normalized = {p.strip().lower() for p in known_profiles if p.strip()}
-
-            # Skip if known secured network is in range
-            visible_known_secured = [
-                n for n in visible
-                if n.get("ssid")
-                and n["ssid"].strip().lower() in known_normalized
-                and not is_open_network(n)
-            ]
-
-            if visible_known_secured:
-                return
-
-            open_nets = get_available_open_networks(visible, known_profiles=known_profiles)
-            if not open_nets or not self.is_running:
-                return
-
-            candidates = [
-                n for n in open_nets
-                if n.get("ssid")
-                and n["ssid"] not in self._failed_open_ssids
-            ]
-
-            if not candidates:
+            candidates = get_switch_candidates(visible, known_profiles=known_profiles, excluded_ssids=excluded)
+            if not candidates or not self.is_running:
                 return
 
             target = candidates[0]
             target_ssid = target["ssid"]
+            target_key = target_ssid.strip().lower()
             target_sig = target.get("signal", 0)
+            kind = "quen thuộc" if target.get("_is_known") else "mở"
 
-            self.main_window.log(f"Tìm thấy mạng mở: {target_ssid} ({target_sig}%). Đang kết nối thử...", "info")
+            if check_internet_fast(0.8):
+                return
+
+            self.main_window.log(f"Tìm thấy Wi-Fi {kind}: {target_ssid} ({target_sig}%). Đang chuyển kết nối...", "info")
             self.tray.update_status("working", f"Kết nối: {target_ssid}...")
 
             if not connect_to_wifi(target_ssid, timeout=7.0):
-                self.main_window.log(f"Không thể kết nối đến mạng mở {target_ssid}.", "warning")
-                self._failed_open_ssids[target_ssid] = time.time()
+                self.main_window.log(f"Không thể kết nối đến Wi-Fi {target_ssid}.", "warning")
+                self._failed_open_ssids[target_key] = time.time()
                 return
 
-            self.main_window.log(f"Đã kết nối vào {target_ssid}. Đang kiểm tra Captive Portal...", "info")
+            self.main_window.log(f"Đã kết nối vào {target_ssid}. Đang kiểm tra mạng...", "info")
             time.sleep(1.8)
 
             cap = check_captive_portal()
-            if cap.get("is_captive"):
-                self.main_window.log(f"Phát hiện '{target_ssid}' có Captive Portal! Đang tiến hành đăng nhập...", "warning")
-                self._perform_login(portal_url=cap.get("portal_url", ""))
-            elif cap.get("has_internet"):
-                self.main_window.log(f"Đã kết nối thành công vào mạng mở: {target_ssid} (Có sẵn Internet).", "success")
+            if cap.get("has_internet"):
+                self.main_window.log(f"Đã kết nối thành công vào {target_ssid} (Có sẵn Internet).", "success")
                 self.tray.update_status("online", f"Đã kết nối: {target_ssid}")
+            elif cap.get("is_captive"):
+                self.main_window.log(f"Phát hiện '{target_ssid}' có Captive Portal! Đang đăng nhập...", "warning")
+                self._perform_login(portal_url=cap.get("portal_url", ""))
             else:
-                self.main_window.log(f"Mạng mở '{target_ssid}' không có Captive Portal hoặc Internet.", "warning")
-                self._failed_open_ssids[target_ssid] = time.time()
+                self.main_window.log(f"Wi-Fi '{target_ssid}' không có Captive Portal hoặc Internet.", "warning")
+                self._failed_open_ssids[target_key] = time.time()
 
         except Exception as e:
             self.main_window.log(f"Lỗi quét và kết nối mạng: {e}", "error")
@@ -277,21 +318,59 @@ class AutoWifiApp:
             return
         self.is_logging_in = True
         self.tray.update_status("working", "Đang đăng nhập...")
+        should_switch = False
         try:
-            ssid = get_wifi_info().get("ssid", "Wi-Fi")
+            cap_pre = check_captive_portal()
+            wifi = get_wifi_info()
+            ssid = wifi.get("ssid", "Wi-Fi") if wifi.get("connected") else ""
+            ssid_key = ssid.strip().lower()
+
+            if cap_pre.get("has_internet"):
+                if ssid_key:
+                    self._failed_open_ssids.pop(ssid_key, None)
+                    self._portal_attempts.pop(ssid_key, None)
+                self.tray.update_status("online", f"Đã kết nối: {ssid or 'Wi-Fi'}")
+                return
+
             res = self.solver.solve(portal_url=portal_url)
             if res.get("success"):
+                if ssid_key:
+                    self._failed_open_ssids.pop(ssid_key, None)
+                    self._portal_attempts.pop(ssid_key, None)
                 msg = res.get("message", "Đã kết nối Internet thành công!")
-                self.tray.update_status("online", f"Đã kết nối: {ssid}")
+                self.tray.update_status("online", f"Đã kết nối: {ssid or 'Wi-Fi'}")
                 show_notification("HCMUS AutoWifi", msg)
+            elif check_internet_fast(1.0):
+                if ssid_key:
+                    self._failed_open_ssids.pop(ssid_key, None)
+                    self._portal_attempts.pop(ssid_key, None)
+                self.tray.update_status("online", f"Đã kết nối: {ssid or 'Wi-Fi'}")
             else:
                 self.main_window.log(res.get("message", "Đăng nhập thất bại."), "warning")
                 self.tray.update_status("captive", "Đăng nhập thất bại, thử lại sau.")
+                if ssid_key:
+                    max_attempts = max(1, int(config.get("max_portal_attempts", _MAX_PORTAL_ATTEMPTS)))
+                    attempts = self._portal_attempts.get(ssid_key, 0) + 1
+                    self._portal_attempts[ssid_key] = attempts
+                    if attempts >= max_attempts:
+                        self._failed_open_ssids[ssid_key] = time.time()
+                        self._portal_attempts[ssid_key] = 0
+                        self.main_window.log(
+                            f"Thử '{ssid}' {attempts} lần không thành công. Tạm bỏ qua và tìm Wi-Fi khác...",
+                            "warning"
+                        )
+                        should_switch = config.get("auto_connect_open_portals", True)
         except Exception as e:
             self.main_window.log(f"Lỗi quá trình đăng nhập: {e}", "error")
         finally:
+            self.last_attempt_time = time.time()
             self.is_logging_in = False
+            if should_switch:
+                self.last_scan_attempt_time = time.time()
             self._check_network_once()
+
+        if should_switch and not self._is_connecting_open:
+            threading.Thread(target=self._scan_and_connect_open_portal, args=(True,), daemon=True).start()
 
     def exit_app(self):
         self.is_running = False

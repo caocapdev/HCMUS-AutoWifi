@@ -31,6 +31,7 @@ dist/
 # Runtime Logs, Profiles & Temp Files
 *.log
 *.tmp
+debug_logs/
 *profile*/
 autowifi_profile_*/
 

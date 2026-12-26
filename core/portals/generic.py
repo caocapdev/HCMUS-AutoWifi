@@ -17,10 +17,20 @@ class GenericPortal(BasePortal):
         return True
 
     def solve_http(self, session: requests.Session, portal_url: str, html: str) -> Optional[Dict[str, Any]]:
-        """
-        Attempts standard HTML form submission if present.
-        """
+        """Attempts HTTP redirect following and standard HTML form submission."""
         try:
+            if not html:
+                resp = session.get(portal_url, timeout=3.0, allow_redirects=True)
+                portal_url, html = resp.url, resp.text
+
+            from core.portals.awing import AwingPortal
+            class _InitResp:
+                def __init__(self, u, t):
+                    self.url, self.text = u, t
+            followed = AwingPortal._follow_html_redirects(session, _InitResp(portal_url, html), max_hops=3)
+            if followed and followed.url != portal_url:
+                portal_url, html = followed.url, followed.text
+
             soup = BeautifulSoup(html, "html.parser")
             form = soup.find("form")
             if not form:

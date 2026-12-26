@@ -3,7 +3,7 @@ from tkinter import ttk, messagebox
 import datetime
 import os
 import webbrowser
-from core.config import config, get_resource_path, APP_VERSION, GITHUB_REPO_URL, AUTHOR_URL
+from core.config import config, get_resource_path, append_debug_log, APP_VERSION, GITHUB_REPO_URL, AUTHOR_URL
 from core.startup_manager import (
     get_current_startup_mode,
     set_startup_mode,
@@ -25,6 +25,15 @@ TEXT_MUTED = "#94a3b8"        # Slate 400
 
 LABEL_TO_MODE = {v: k for k, v in MODE_LABELS.items()}
 STARTUP_CHOICES = list(MODE_LABELS.values())
+
+SOLVER_MODE_LABELS = {
+    "both": "Song song HTTP & Trình duyệt (Khuyên dùng)",
+    "http_then_browser": "Thử HTTP trước, lỗi mới mở Trình duyệt",
+    "http_only": "Chỉ HTTP (Không mở trình duyệt)",
+    "browser_only": "Chỉ Trình duyệt",
+}
+LABEL_TO_SOLVER_MODE = {v: k for k, v in SOLVER_MODE_LABELS.items()}
+SOLVER_CHOICES = list(SOLVER_MODE_LABELS.values())
 
 class MainWindow:
     def __init__(self, callbacks):
@@ -198,62 +207,159 @@ class MainWindow:
         req_w = self.root.winfo_reqwidth()
         req_h = self.root.winfo_reqheight()
 
-        target_w = max(660, req_w + 20)
-        target_h = max(req_h + 12, 680)
-
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
 
-        w = min(target_w, max(sw - 40, 600)) if sw > 600 else target_w
-        h = min(target_h, max(sh - 70, 500)) if sh > 500 else target_h
+        target_w = max(660, req_w + 20)
+        target_h = max(640, req_h + 12)
+
+        w = min(target_w, max(sw - 40, 480))
+        h = min(target_h, max(sh - 80, 420))
 
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2)
 
         self.root.geometry(f"{w}x{h}+{x}+{y}")
-        self.root.minsize(min(580, w), min(h, req_h))
+        self.root.minsize(min(480, w), min(420, h))
 
     def _build_settings_tab(self, parent):
-        card = tk.Frame(parent, bg=CARD_BG, padx=18, pady=12, highlightbackground=CARD_BORDER, highlightthickness=1)
-        card.pack(fill=tk.BOTH, expand=True, pady=6)
+        # Pinned save bar at bottom so it is always visible at any resolution
+        save_bar = tk.Frame(parent, bg=BG_COLOR, pady=4)
+        save_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Button(
+            save_bar, text="Lưu cấu hình", font=("Segoe UI", 10, "bold"), fg="#ffffff", bg=PRIMARY_BLUE,
+            activebackground=PRIMARY_HOVER, activeforeground="#ffffff", relief=tk.FLAT, padx=18, pady=6, cursor="hand2", command=self._save_settings
+        ).pack(side=tk.RIGHT)
 
-        # Startup Dropdown
-        row_startup = tk.Frame(card, bg=CARD_BG)
-        row_startup.pack(fill=tk.X, pady=(0, 8))
-        tk.Label(row_startup, text="Khởi động cùng Windows:", font=("Segoe UI", 10, "bold"), fg=TEXT_MAIN, bg=CARD_BG).pack(side=tk.LEFT, padx=(0, 10))
+        # Scrollable container for all settings
+        container = tk.Frame(parent, bg=CARD_BG, highlightbackground=CARD_BORDER, highlightthickness=1)
+        container.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(6, 2))
+
+        canvas = tk.Canvas(container, bg=CARD_BG, highlightthickness=0, borderwidth=0)
+        vbar = tk.Scrollbar(container, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        card = tk.Frame(canvas, bg=BG_COLOR, padx=6, pady=6)
+        win_id = canvas.create_window((0, 0), window=card, anchor="nw")
+
+        checkbox_widgets = []
+        def _on_canvas_configure(event):
+            canvas.itemconfigure(win_id, width=event.width)
+            wrap_w = max(220, event.width - 68)
+            for cb in checkbox_widgets:
+                cb.configure(wraplength=wrap_w)
+
+        def _on_card_configure(event):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        canvas.bind("<Configure>", _on_canvas_configure)
+        card.bind("<Configure>", _on_card_configure)
+
+        def _on_mousewheel(event):
+            if canvas.winfo_exists():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+
+        def _make_group(title: str):
+            grp = tk.Frame(card, bg=CARD_BG, padx=14, pady=10, highlightbackground=CARD_BORDER, highlightthickness=1)
+            grp.pack(fill=tk.X, pady=(0, 8))
+            tk.Label(grp, text=title, font=("Segoe UI", 10, "bold"), fg="#38bdf8", bg=CARD_BG).pack(anchor="w", pady=(0, 6))
+            return grp
+
+        self.checkbox_vars = {}
+        def _add_checkbox(grp, key: str, text: str, default: bool = True):
+            var = tk.BooleanVar(value=config.get(key, default))
+            self.checkbox_vars[key] = (var, text)
+            cb = tk.Checkbutton(
+                grp, text=text, variable=var, font=("Segoe UI", 10), fg=TEXT_MAIN, bg=CARD_BG,
+                activebackground=CARD_BG, activeforeground=TEXT_MAIN, selectcolor="#090d16",
+                justify=tk.LEFT, anchor="w", cursor="hand2"
+            )
+            cb.pack(fill=tk.X, anchor="w", pady=2)
+            checkbox_widgets.append(cb)
+
+        def _add_stepper(grp, label: str, var: tk.StringVar, v_min: int, v_max: int, step: int, unit: str):
+            row = tk.Frame(grp, bg=CARD_BG)
+            row.pack(fill=tk.X, pady=3)
+            tk.Label(row, text=label, font=("Segoe UI", 10), fg=TEXT_MAIN, bg=CARD_BG).pack(side=tk.LEFT)
+
+            ctrl = tk.Frame(row, bg=CARD_BG)
+            ctrl.pack(side=tk.RIGHT)
+
+            def _adjust(delta):
+                try:
+                    cur = int(var.get())
+                except ValueError:
+                    cur = v_min
+                var.set(str(max(v_min, min(v_max, cur + delta))))
+
+            tk.Button(
+                ctrl, text="−", font=("Segoe UI", 11, "bold"), width=3,
+                fg=TEXT_MAIN, bg="#0f172a", activebackground=CARD_BORDER, activeforeground="#ffffff",
+                relief=tk.FLAT, cursor="hand2", command=lambda: _adjust(-step)
+            ).pack(side=tk.LEFT)
+
+            entry = tk.Entry(
+                ctrl, textvariable=var, width=5, justify=tk.CENTER,
+                font=("Segoe UI", 10, "bold"), fg=TEXT_MAIN, bg="#090d16",
+                insertbackground=TEXT_MAIN, relief=tk.FLAT, bd=4
+            )
+            entry.pack(side=tk.LEFT, padx=4)
+
+            tk.Button(
+                ctrl, text="+", font=("Segoe UI", 11, "bold"), width=3,
+                fg=TEXT_MAIN, bg="#0f172a", activebackground=CARD_BORDER, activeforeground="#ffffff",
+                relief=tk.FLAT, cursor="hand2", command=lambda: _adjust(step)
+            ).pack(side=tk.LEFT)
+
+            tk.Label(ctrl, text=unit, font=("Segoe UI", 9), fg=TEXT_MUTED, bg=CARD_BG, width=4, anchor="w").pack(side=tk.LEFT, padx=(6, 0))
+
+        # Group 1: Khởi động & Ứng dụng
+        g_app = _make_group("Khởi động & Ứng dụng")
+        row_startup = tk.Frame(g_app, bg=CARD_BG)
+        row_startup.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(row_startup, text="Khởi động cùng Windows:", font=("Segoe UI", 10), fg=TEXT_MAIN, bg=CARD_BG).pack(side=tk.LEFT, padx=(0, 10))
         self.combo_startup = ttk.Combobox(row_startup, values=STARTUP_CHOICES, state="readonly", font=("Segoe UI", 10))
         self.combo_startup.set(MODE_LABELS.get(get_current_startup_mode(), STARTUP_CHOICES[0]))
         self.combo_startup.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        _add_checkbox(g_app, "notifications", "Gửi thông báo khi đăng nhập thành công", True)
+        _add_checkbox(g_app, "close_to_tray", "Thu nhỏ vào khay hệ thống khi đóng cửa sổ", True)
+        _add_checkbox(g_app, "debug_mode", "Chế độ Debug (xuất log và HTML/JS portal vào debug_logs/)", False)
 
-        # General Checkboxes
-        self.checkbox_vars = {
-            "auto_login_enabled": (tk.BooleanVar(value=config.get("auto_login_enabled", True)), "Tự động đăng nhập khi phát hiện Captive Portal"),
-            "auto_connect_open_portals": (tk.BooleanVar(value=config.get("auto_connect_open_portals", True)), "Tự động kết nối Wi-Fi mở (Captive Portal) khi không có mạng quen thuộc"),
-            "headless": (tk.BooleanVar(value=config.get("headless", True)), "Chế độ ẩn trình duyệt (Headless)"),
-            "ignore_ssl_errors": (tk.BooleanVar(value=config.get("ignore_ssl_errors", True)), "Tự động bỏ qua cảnh báo bảo mật (Not Secure / SSL)"),
-            "browser_speed_optimization": (tk.BooleanVar(value=config.get("browser_speed_optimization", True)), "Tối ưu tốc độ trình duyệt (Tắt GPU, chống throttle)"),
-            "notifications": (tk.BooleanVar(value=config.get("notifications", True)), "Gửi thông báo khi đăng nhập thành công"),
-            "close_to_tray": (tk.BooleanVar(value=config.get("close_to_tray", True)), "Thu nhỏ vào khay hệ thống khi đóng")
-        }
+        # Group 2: Tự động kết nối & Chuyển Wi-Fi
+        g_wifi = _make_group("Tự động kết nối & Chuyển Wi-Fi")
+        _add_checkbox(g_wifi, "auto_login_enabled", "Tự động đăng nhập khi phát hiện Captive Portal", True)
+        _add_checkbox(g_wifi, "auto_connect_open_portals", "Tự động tìm & chuyển sang Wi-Fi khác khi mất mạng hoặc portal lỗi", True)
 
-        for var, text in self.checkbox_vars.values():
-            tk.Checkbutton(card, text=text, variable=var, font=("Segoe UI", 10), fg=TEXT_MAIN, bg=CARD_BG,
-                           activebackground=CARD_BG, activeforeground=TEXT_MAIN, selectcolor="#090d16", cursor="hand2").pack(anchor="w", pady=2)
+        # Group 3: Trình duyệt & Xử lý Portal
+        g_solver = _make_group("Trình duyệt & Xử lý Portal")
+        row_solver = tk.Frame(g_solver, bg=CARD_BG)
+        row_solver.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(row_solver, text="Phương thức xác thực:", font=("Segoe UI", 10), fg=TEXT_MAIN, bg=CARD_BG).pack(side=tk.LEFT, padx=(0, 10))
+        self.combo_solver = ttk.Combobox(row_solver, values=SOLVER_CHOICES, state="readonly", font=("Segoe UI", 10))
+        self.combo_solver.set(SOLVER_MODE_LABELS.get(config.get("solver_mode", "both"), SOLVER_CHOICES[0]))
+        self.combo_solver.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        _add_checkbox(g_solver, "headless", "Chế độ ẩn trình duyệt (Headless)", True)
+        _add_checkbox(g_solver, "ignore_ssl_errors", "Tự động bỏ qua cảnh báo bảo mật (Not Secure / SSL)", True)
+        _add_checkbox(g_solver, "browser_speed_optimization", "Tối ưu tốc độ trình duyệt (Tắt GPU, chống throttle)", True)
 
-        # Row with Interval + Save Button side by side
-        row_bottom = tk.Frame(card, bg=CARD_BG)
-        row_bottom.pack(fill=tk.X, pady=(8, 0))
-
-        tk.Label(row_bottom, text="Chu kỳ quét kết nối Wi-Fi (giây):", font=("Segoe UI", 10), fg=TEXT_MAIN, bg=CARD_BG).pack(side=tk.LEFT)
+        # Group 4: Thời gian & Giới hạn
+        g_timing = _make_group("Thời gian & Giới hạn")
         self.var_interval = tk.StringVar(value=str(config.get("check_interval", 1)))
-        spn = tk.Spinbox(row_bottom, from_=1, to=60, width=5, textvariable=self.var_interval, bg="#090d16", fg=TEXT_MAIN, font=("Segoe UI", 10))
-        spn.pack(side=tk.LEFT, padx=10)
+        self.var_scan_cooldown = tk.StringVar(value=str(config.get("scan_open_cooldown", 12)))
+        self.var_max_attempts = tk.StringVar(value=str(config.get("max_portal_attempts", 2)))
+        self.var_failed_cooldown = tk.StringVar(value=str(config.get("failed_ssid_cooldown", 120)))
+        self.var_browser_timeout = tk.StringVar(value=str(config.get("max_browser_duration", 20)))
 
-        btn_save = tk.Button(
-            row_bottom, text="Lưu cấu hình", font=("Segoe UI", 10, "bold"), fg="#ffffff", bg=PRIMARY_BLUE,
-            activebackground=PRIMARY_HOVER, activeforeground="#ffffff", relief=tk.FLAT, padx=16, pady=5, cursor="hand2", command=self._save_settings
-        )
-        btn_save.pack(side=tk.RIGHT)
+        _add_stepper(g_timing, "Chu kỳ kiểm tra Wi-Fi", self.var_interval, 1, 60, 1, "giây")
+        _add_stepper(g_timing, "Chờ quét & chuyển Wi-Fi", self.var_scan_cooldown, 5, 120, 5, "giây")
+        _add_stepper(g_timing, "Số lần thử tối đa mỗi Wi-Fi", self.var_max_attempts, 1, 10, 1, "lần")
+        _add_stepper(g_timing, "Tạm bỏ qua Wi-Fi lỗi", self.var_failed_cooldown, 10, 600, 10, "giây")
+        _add_stepper(g_timing, "Timeout trình duyệt", self.var_browser_timeout, 5, 120, 5, "giây")
 
     def sync_startup_mode_ui(self):
         def _sync():
@@ -280,11 +386,23 @@ class MainWindow:
         for key, (var, _) in self.checkbox_vars.items():
             config.set(key, var.get())
 
-        try:
-            interval = max(1, int(self.var_interval.get()))
-            config.set("check_interval", interval)
-        except ValueError:
-            pass
+        solver_mode = LABEL_TO_SOLVER_MODE.get(self.combo_solver.get(), "both")
+        config.set("solver_mode", solver_mode)
+
+        int_rules = [
+            ("check_interval", self.var_interval, 1, 60),
+            ("max_browser_duration", self.var_browser_timeout, 5, 120),
+            ("scan_open_cooldown", self.var_scan_cooldown, 5, 120),
+            ("max_portal_attempts", self.var_max_attempts, 1, 10),
+            ("failed_ssid_cooldown", self.var_failed_cooldown, 10, 600),
+        ]
+        for key, var, v_min, v_max in int_rules:
+            try:
+                val = max(v_min, min(v_max, int(var.get())))
+                var.set(str(val))
+                config.set(key, val)
+            except ValueError:
+                pass
 
         self.log("Đã lưu cấu hình thành công.", "success")
         messagebox.showinfo("Cài đặt", "Cấu hình đã được lưu thành công!")
@@ -293,8 +411,9 @@ class MainWindow:
         self.log_text.delete("1.0", tk.END)
 
     def log(self, message: str, tag: str = "info"):
+        ts = datetime.datetime.now().strftime("[%H:%M:%S] ")
+        append_debug_log(f"{ts}[{tag.upper()}] {message}")
         def _append():
-            ts = datetime.datetime.now().strftime("[%H:%M:%S] ")
             self.log_text.insert(tk.END, ts, "time")
             self.log_text.insert(tk.END, f"{message}\n", tag)
             self.log_text.see(tk.END)

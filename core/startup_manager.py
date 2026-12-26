@@ -107,7 +107,27 @@ def is_task_enabled() -> bool:
 
 def enable_scheduled_task() -> tuple[bool, str]:
     cmd_path, cmd_args = get_task_command_parts()
-    # Attempt 1: schtasks.exe
+    # Prefer PowerShell so battery & runtime limits don't stop background solving while locked
+    try:
+        ps = (
+            f"$a=New-ScheduledTaskAction -Execute '{cmd_path}' -Argument '{cmd_args}'; "
+            f"$t=New-ScheduledTaskTrigger -AtLogOn; "
+            f"$p=New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; "
+            f"$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); "
+            f"Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $a -Trigger $t -Principal $p -Settings $s -Force"
+        )
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            creationflags=_NO_WINDOW
+        )
+        if p.returncode == 0 and is_task_enabled():
+            return True, "Đã tạo tác vụ Task Scheduler thành công."
+    except Exception:
+        pass
+
+    # Fallback: schtasks.exe
     cmd = [
         "schtasks.exe", "/Create",
         "/TN", TASK_NAME,
@@ -124,20 +144,6 @@ def enable_scheduled_task() -> tuple[bool, str]:
             creationflags=_NO_WINDOW
         )
         if p.returncode == 0:
-            return True, "Đã tạo tác vụ Task Scheduler thành công."
-    except Exception:
-        pass
-
-    # Attempt 2: PowerShell Register-ScheduledTask fallback
-    try:
-        ps = f"$a=New-ScheduledTaskAction -Execute '{cmd_path}' -Argument '{cmd_args}'; $t=New-ScheduledTaskTrigger -AtLogOn; $p=New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $a -Trigger $t -Principal $p -Settings $s -Force"
-        p = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            text=True,
-            creationflags=_NO_WINDOW
-        )
-        if p.returncode == 0 and is_task_enabled():
             return True, "Đã tạo tác vụ Task Scheduler thành công."
     except Exception as e:
         return False, str(e)

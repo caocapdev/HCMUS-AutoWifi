@@ -2,6 +2,20 @@
 
 Mọi thay đổi đáng chú ý của HCMUS AutoWifi được ghi nhận tại đây.
 
+## [1.2.0] - 2026-12-26
+
+### Tính năng mới
+- Giải mã trực tiếp cổng React SPA của Wi-Mesh (`wifiInfo`, `/assets/config.json`, `/api-connect/check/`) và trích xuất đăng nhập `iWifiPro` (`wimesh.iwifipro.vn`) hoàn toàn qua HTTP.
+- Thêm tùy chọn phương thức xác thực trong Cài đặt (`Song song HTTP & Trình duyệt`, `Thử HTTP trước, lỗi mới mở Trình duyệt`, `Chỉ HTTP`, `Chỉ Trình duyệt`).
+- Thêm Chế độ Debug (`debug_mode`) xuất log và HTML/JS portal vào `debug_logs/`.
+- Chia lại 4 nhóm trong tab Cài đặt, thay Spinbox bằng nút `−`/`+` dễ thao tác và thêm thanh cuộn cho mọi độ phân giải.
+
+### Sửa & Tối ưu
+- Chống Windows account lockout ở màn hình khóa: cô lập Edge (`--guest`, tắt auto-auth/HTTPS-First), dọn sạch cây tiến trình (`taskkill /F /T`), giới hạn số lần thử mỗi Wi-Fi rồi tự chuyển Wi-Fi khác.
+- Ưu tiên Wi-Fi có mật khẩu đã lưu trước Wi-Fi mở khi tự động chuyển mạng.
+- Sửa lỗi nhận nhầm `Đã ngắt kết nối` trên Windows tiếng Việt và bổ sung fallback probe (`gstatic`, `apple`, TLS `1.1.1.1:443`) tránh báo sai mất mạng.
+- Ưu tiên PowerShell `Register-ScheduledTask` khi bật Task Scheduler để không dừng tác vụ khi dùng pin.
+
 ## [1.1.0] - 2026-11-13
 
 ### Tính năng mới
